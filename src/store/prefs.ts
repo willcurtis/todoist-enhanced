@@ -1,11 +1,13 @@
 import type { Locale } from '@/i18n';
+import { DEFAULT_COMPLETION_CHOICE, isCompletionChoice, type CompletionChoice } from '@/lib/completionSound';
 import type { EstimateStorage, ViewId } from '@/domain/types';
-import { DEFAULT_WEEK_LABEL, defaultViewPrefs, type ViewPrefs } from '@/domain/types';
+import { DEFAULT_MONTH_LABEL, DEFAULT_WEEK_LABEL, defaultViewPrefs, type ViewPrefs } from '@/domain/types';
 import { defaultConflictSettings, type ConflictSettings } from '@/domain/conflicts';
 import { defaultCapacity, type DailyCapacity } from '@/domain/load';
 import { DATE_FORMATS, type DateFormat } from '@/domain/dates';
 import { DEFAULT_DUST_MONTHS, isDustMonths, type DustMonths } from '@/domain/views';
 import { defaultSidebarNav, readSidebarNav, type SidebarNav } from '@/domain/sidebar';
+import { isViewKey, readProjectViews, readStringMap, type ProjectViews } from '@/domain/projectViews';
 import {
   defaultDetailOrder, defaultTaskFields, readDetailOrder, readTaskFields, type DetailChip, type TaskFields,
 } from '@/domain/taskDetails';
@@ -39,6 +41,13 @@ export interface SyncedView {
   sort: ViewPrefs['sort'];
   showSubtasks: boolean;
   showCompleted: boolean;
+  calendar?: ViewPrefs['calendar'];
+  matrix?: ViewPrefs['matrix'];
+  /**
+   * Only on a saved view of a project (#333): its filters are what it is for,
+   * so they go with it. The project's own first view keeps them on the device.
+   */
+  filters?: ViewPrefs['filters'];
   /* A `wide` written by a 1.x build is still in some comments and is ignored:
      a board is always the width of the page now. */
 }
@@ -48,28 +57,33 @@ export interface SyncedView {
  *
  * Everything in the Settings panel — the general ones, the matrix, the look
  * (accent, theme, density) — and part of each project's Display control (see
- * SyncedView). Not whether the sidebar is folded, which is a matter of the
- * window in front of you, nor the display of pages other than projects.
+ * SyncedView), and of every other page that has one: a tag, a filter,
+ * Upcoming. Without them a sort chosen on a tag page was gone after signing out
+ * and back in. Not whether the sidebar is folded, which is a matter of the
+ * window in front of you.
  */
-export type SyncedPreferences = Omit<Preferences, 'sidebarCollapsed' | 'views'> & {
+export type SyncedPreferences = Omit<Preferences, 'sidebarCollapsed' | 'activeViews' | 'views'> & {
   views: Record<string, SyncedView>;
 };
 
 export function syncedPreferences(prefs: Preferences): SyncedPreferences {
-  const { sidebarCollapsed: _folded, views, ...rest } = prefs;
+  const { sidebarCollapsed: _folded, activeViews: _open, views, projectViews, ...rest } = prefs;
   /* Sorted, so two devices holding the same settings write the same text
      and never take turns rewriting the comment. */
-  const projectViews = Object.entries(views)
-    .filter(([key]) => key.startsWith('project:'))
+  const projectViews_ = Object.entries(views)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, view]): [string, SyncedView] => [key, {
       mode: view.mode,
+      ...(view.calendar ? { calendar: view.calendar } : {}),
+      ...(view.matrix ? { matrix: view.matrix } : {}),
       group: view.group,
       sort: view.sort,
       showSubtasks: view.filters.showSubtasks,
       showCompleted: view.filters.showCompleted,
+      ...(isViewKey(key) ? { filters: view.filters } : {}),
     }]);
-  return { ...rest, views: Object.fromEntries(projectViews) };
+  const sortedViews = Object.fromEntries(Object.entries(projectViews).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  return { ...rest, projectViews: sortedViews, views: Object.fromEntries(projectViews_) };
 }
 
 /** The settings as the comment holds them: what travels, and when it was written. */
@@ -113,8 +127,7 @@ export function settingsCommentMatches(content: string, prefs: Preferences): boo
 
 /**
  * Settings from the account laid over the ones on this device: the device
- * keeps what does not travel (the folded sidebar, the display of pages other
- * than projects), the account decides the rest.
+ * keeps what does not travel (the folded sidebar), the account decides the rest.
  */
 export function mergeSynced(
   local: Preferences,
@@ -122,18 +135,23 @@ export function mergeSynced(
   locale: Locale,
 ): Preferences {
   const { views: remoteViews, savedAt: _stamp, ...settings } = remote;
-  const hydrated = hydratePreferences({ ...local, ...settings, views: undefined, estimateStorage: settings.estimateStorage ?? null }, locale);
+  const legacyMatrixHorizon = settings.eisenhowerHorizon ?? (settings.eisenhowerEnabled
+    ? (settings.eisenhowerShowFuture ? 'all' : 'today') : local.eisenhowerHorizon);
+  const hydrated = hydratePreferences({ ...local, ...settings, eisenhowerHorizon: legacyMatrixHorizon, views: undefined, estimateStorage: settings.estimateStorage ?? null }, locale);
   const views = { ...local.views };
   for (const [key, shared] of Object.entries(remoteViews ?? {})) {
-    if (!key.startsWith('project:') || !shared) continue;
+    if (!shared) continue;
     const mine = local.views[key] ?? defaultViewPrefs(key);
     views[key] = {
       ...mine,
       mode: shared.mode ?? mine.mode,
+      calendar: shared.calendar ?? mine.calendar,
+      matrix: shared.matrix ?? mine.matrix,
       group: shared.group ?? mine.group,
       sort: shared.sort ?? mine.sort,
       filters: {
         ...mine.filters,
+        ...(shared.filters ?? {}),
         showSubtasks: shared.showSubtasks ?? mine.filters.showSubtasks,
         showCompleted: shared.showCompleted ?? mine.filters.showCompleted,
       },
@@ -144,10 +162,13 @@ export function mergeSynced(
 
 /** The views that make sense as a landing page: no view that needs an id. */
 export const HOME_VIEWS = [
-  'week', 'today', 'inbox', 'upcoming', 'someday', 'dashboard', 'insights', 'labels',
+  'week', 'today', 'inbox', 'upcoming', 'someday', 'matrix', 'dashboard', 'insights', 'labels',
 ] as const satisfies readonly ViewId[];
 
 export type HomeView = (typeof HOME_VIEWS)[number];
+
+/** Where the app opens when the chosen homepage is a view that is switched off. */
+export const FALLBACK_HOME: HomeView = 'week';
 
 /**
  * How much room a list gives each task.
@@ -175,6 +196,16 @@ export type Theme = (typeof THEMES)[number];
 
 export const isTheme = (value: unknown): value is Theme =>
   typeof value === 'string' && (THEMES as readonly string[]).includes(value);
+
+/**
+ * Which dark: the classic charcoal, or pure black for OLED screens (#346).
+ * Only read while the resolved scheme is dark, including when "system" lands there.
+ */
+export const DARK_STYLES = ['classic', 'amoled'] as const;
+export type DarkStyle = (typeof DARK_STYLES)[number];
+
+export const isDarkStyle = (value: unknown): value is DarkStyle =>
+  typeof value === 'string' && (DARK_STYLES as readonly string[]).includes(value);
 
 /**
  * The brand colour.
@@ -263,10 +294,14 @@ export const isTaskChips = (value: unknown): value is TaskChips =>
 export const MATRIX_LAYOUTS = ['list', 'matrix'] as const;
 export type MatrixLayout = (typeof MATRIX_LAYOUTS)[number];
 
+/** Each rule reads the date and the deadline alike: either one can make a task urgent (#329). */
 export const EISENHOWER_URGENCY_RULES = [
   'overdue', 'today', 'tomorrow', 'after-tomorrow', 'next-seven', 'week',
 ] as const;
 export type EisenhowerUrgencyRule = (typeof EISENHOWER_URGENCY_RULES)[number];
+
+export const MATRIX_HORIZONS = ['today', 'tomorrow', 'week', 'seven', 'month', 'all'] as const;
+export type MatrixHorizon = (typeof MATRIX_HORIZONS)[number];
 
 export const EISENHOWER_PRIORITIES = [1, 2, 3, 4] as const;
 export type EisenhowerPriority = (typeof EISENHOWER_PRIORITIES)[number];
@@ -287,6 +322,10 @@ export const isWeekLayout = (value: unknown): value is WeekLayout =>
 
 /** Everything the user can tune. Stored on the device, never on a server. */
 export interface Preferences {
+  /** Days on which the voluntary survey invitation was eligible, at most three. */
+  surveyVisitDays: string[];
+  /** A permanent, account-synchronised refusal of the automatic invitation. */
+  surveyDismissed: boolean;
   locale: Locale;
   /** Null means this account has not yet chosen; reads and writes default to tags. */
   estimateStorage: EstimateStorage | null;
@@ -305,6 +344,10 @@ export interface Preferences {
   dailyCapacity: DailyCapacity;
   weeklyCapacityOverride: number | null;
   showQuickGroup: boolean;
+  /** Lists take the whole page, on every page at once (#403). Display's Full width switch writes it. */
+  listFullWidth: boolean;
+  /** The sound that plays when a task is ticked off, or none (#282). */
+  completionSoundChoice: CompletionChoice;
   /** The Gathering dust group at the top of Someday (#161). */
   showDustGroup: boolean;
   /** How many months a task sits in Someday before it is said to gather dust. */
@@ -315,6 +358,8 @@ export interface Preferences {
   density: Density;
   /** The colour scheme; "system" follows the device. */
   theme: Theme;
+  /** Classic dark or pure black, whenever the scheme is dark. */
+  darkStyle: DarkStyle;
   /** The brand colour. Every accent exists in both schemes. */
   accent: Accent;
   /** How the app is framed: a floating sidebar or a floating page. */
@@ -329,6 +374,10 @@ export interface Preferences {
   sidebarSearch: boolean;
   /** The numbers beside each list. */
   sidebarCounts: boolean;
+  /** What a Pomodoro session shows when it starts: the toolbar's timer, or the full screen. */
+  pomodoroDisplay: 'discreet' | 'fullscreen';
+  /** The choice above was offered, in the setup or after What's new. */
+  pomodoroAsked: boolean;
   /** What a task row shows, for every list (domain/taskDetails). */
   taskFields: TaskFields;
   /** The order of the chips beneath a task's title. */
@@ -350,6 +399,13 @@ export interface Preferences {
   accentCustom: string;
   /** Filters, grouping, sorting and mode are remembered per view. */
   views: Record<string, ViewPrefs>;
+  /**
+   * The saved views of each project (#333): their names and order. What a view
+   * shows is in `views`, under the key `viewKeyOf` gives it.
+   */
+  projectViews: Record<string, ProjectViews>;
+  /** The view each project was last opened on, on this device (not shared). */
+  activeViews: Record<string, string>;
   upcomingHorizonDays: number;
   /** Whether Today has a page of its own beside My week. */
   weekLayout: WeekLayout;
@@ -361,6 +417,8 @@ export interface Preferences {
    * either rare enough or structural enough not to need the same courtesy.
    */
   weekLabel: string;
+  /** The tag that means "for this month, no day yet". `thismonth` unless changed (#475). */
+  monthLabel: string;
   /**
    * How long a project may go untouched before the weekly review mentions it.
    *
@@ -382,6 +440,7 @@ export interface Preferences {
   eisenhowerImportant: EisenhowerPriority[];
   /** Whether tasks dated after today are included in the matrix. */
   eisenhowerShowFuture: boolean;
+  eisenhowerHorizon: MatrixHorizon;
   /** Whether the undated Someday backlog is included in the matrix. */
   eisenhowerIncludeSomeday: boolean;
   /** Narrows the matrix to one workspace's projects; null is every workspace. */
@@ -411,6 +470,8 @@ export interface Preferences {
 }
 
 export const defaultPreferences = (locale: Locale): Preferences => ({
+  surveyVisitDays: [],
+  surveyDismissed: false,
   locale,
   estimateStorage: null,
   homepage: 'week',
@@ -420,12 +481,15 @@ export const defaultPreferences = (locale: Locale): Preferences => ({
   dailyCapacity: defaultCapacity(),
   weeklyCapacityOverride: null,
   showQuickGroup: true,
+  listFullWidth: false,
+  completionSoundChoice: DEFAULT_COMPLETION_CHOICE,
   showDustGroup: true,
   dustAfterMonths: DEFAULT_DUST_MONTHS,
   conflicts: defaultConflictSettings(),
   sidebarCollapsed: false,
   density: 'comfortable',
   theme: 'dark',
+  darkStyle: 'classic',
   accent: 'custom',
   layout: 'page-float',
   background: 'neutral',
@@ -433,22 +497,28 @@ export const defaultPreferences = (locale: Locale): Preferences => ({
   sidebarNav: defaultSidebarNav(),
   sidebarSearch: true,
   sidebarCounts: true,
+  pomodoroDisplay: 'discreet',
+  pomodoroAsked: false,
   taskFields: defaultTaskFields(),
   detailOrder: defaultDetailOrder(),
   taskChips: 'classic',
   dashboardOrder: [],
   accentCustom: '#36f9b0',
   views: {},
-  upcomingHorizonDays: 15,
+  projectViews: {},
+  activeViews: {},
+  upcomingHorizonDays: 7,
   weekLayout: 'unified',
   weekLabel: DEFAULT_WEEK_LABEL,
+  monthLabel: DEFAULT_MONTH_LABEL,
   quietAfterDays: 14,
-  includeSectionsInSearch: false,
+  includeSectionsInSearch: true,
   eisenhowerEnabled: false,
   eisenhowerLayout: 'matrix',
   eisenhowerUrgent: ['overdue', 'today'],
   eisenhowerImportant: [1, 2],
   eisenhowerShowFuture: false,
+  eisenhowerHorizon: 'week',
   eisenhowerIncludeSomeday: false,
   eisenhowerWorkspace: null,
   onboarded: false,
@@ -465,8 +535,20 @@ export const defaultPreferences = (locale: Locale): Preferences => ({
  * The defaults are the view's own: what a page opens grouped by depends on
  * what the page is, so the key goes with the question.
  */
-export const viewPrefs = (prefs: Preferences, viewKey: string): ViewPrefs =>
-  prefs.views[viewKey] ?? defaultViewPrefs(viewKey);
+const viewCache = new WeakMap<Preferences, Map<string, ViewPrefs>>();
+export const viewPrefs = (prefs: Preferences, viewKey: string): ViewPrefs => {
+  let views = viewCache.get(prefs);
+  if (!views) { views = new Map(); viewCache.set(prefs, views); }
+  const cached = views.get(viewKey);
+  if (cached) return cached;
+  const base = defaultViewPrefs(viewKey);
+  const saved = prefs.views[viewKey];
+  const merged = saved ? { ...base, ...saved, filters: { ...base.filters, ...saved.filters } } : base;
+  /* One setting for every page: a switch set on one list is the others' too (#403). */
+  const value = merged.fullWidth === prefs.listFullWidth ? merged : { ...merged, fullWidth: prefs.listFullWidth };
+  views.set(viewKey, value);
+  return value;
+};
 
 /**
  * Merges stored preferences over the defaults so a version that adds a new
@@ -489,6 +571,7 @@ export function hydratePreferences(stored: unknown, locale: Locale): Preferences
     homepage: isHomeView(s.homepage) ? s.homepage : base.homepage,
     density: isDensity(s.density) ? s.density : base.density,
     theme: isTheme(s.theme) ? s.theme : base.theme,
+    darkStyle: isDarkStyle(s.darkStyle) ? s.darkStyle : base.darkStyle,
     accent: isAccent(s.accent) ? s.accent : base.accent,
     // Settings written by a 1.x build have neither: they get the defaults.
     layout: isLayout(s.layout) ? s.layout : base.layout,
@@ -497,6 +580,8 @@ export function hydratePreferences(stored: unknown, locale: Locale): Preferences
     sidebarNav: readSidebarNav(s.sidebarNav),
     sidebarSearch: s.sidebarSearch !== false,
     sidebarCounts: s.sidebarCounts !== false,
+    pomodoroDisplay: s.pomodoroDisplay === 'fullscreen' ? 'fullscreen' : 'discreet',
+    pomodoroAsked: s.pomodoroAsked === true,
     taskFields: readTaskFields(s.taskFields),
     detailOrder: readDetailOrder(s.detailOrder),
     // A missing choice is the published text layout, for an old account as much as a new one.
@@ -514,10 +599,13 @@ export function hydratePreferences(stored: unknown, locale: Locale): Preferences
     weekLabel: typeof s.weekLabel === 'string' && s.weekLabel.trim()
       ? s.weekLabel.trim()
       : base.weekLabel,
+    monthLabel: typeof s.monthLabel === 'string' && s.monthLabel.trim()
+      ? s.monthLabel.trim()
+      : base.monthLabel,
     quietAfterDays: Number.isFinite(s.quietAfterDays) && (s.quietAfterDays as number) > 0
       ? Math.round(s.quietAfterDays as number)
       : base.quietAfterDays,
-    includeSectionsInSearch: s.includeSectionsInSearch === true,
+    includeSectionsInSearch: s.includeSectionsInSearch !== false,
     eisenhowerEnabled: s.eisenhowerEnabled === true,
     eisenhowerLayout: isMatrixLayout(s.eisenhowerLayout)
       ? s.eisenhowerLayout
@@ -529,12 +617,20 @@ export function hydratePreferences(stored: unknown, locale: Locale): Preferences
       ? s.eisenhowerImportant.filter(isEisenhowerPriority)
       : base.eisenhowerImportant,
     eisenhowerShowFuture: s.eisenhowerShowFuture === true,
+    eisenhowerHorizon: MATRIX_HORIZONS.includes(s.eisenhowerHorizon as MatrixHorizon)
+      ? s.eisenhowerHorizon as MatrixHorizon
+      : s.eisenhowerEnabled ? (s.eisenhowerShowFuture ? 'all' : 'today') : base.eisenhowerHorizon,
     eisenhowerIncludeSomeday: s.eisenhowerIncludeSomeday === true,
     eisenhowerWorkspace: typeof s.eisenhowerWorkspace === 'string' ? s.eisenhowerWorkspace : null,
     showDustGroup: s.showDustGroup !== false,
+    /* Before it was global, each page kept its own: one already on stays on. */
+    listFullWidth: typeof s.listFullWidth === 'boolean' ? s.listFullWidth : Object.values(s.views ?? {}).some((view) => view?.fullWidth === true),
+    completionSoundChoice: isCompletionChoice(s.completionSoundChoice) ? s.completionSoundChoice : base.completionSoundChoice,
     // Only the delays the Settings offers: anything else reads as the default.
     dustAfterMonths: isDustMonths(s.dustAfterMonths) ? s.dustAfterMonths : base.dustAfterMonths,
     onboarded: s.onboarded === true,
+    surveyVisitDays: Array.isArray(s.surveyVisitDays) ? [...new Set(s.surveyVisitDays.filter((day): day is string => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day)))].sort().slice(-3) : [],
+    surveyDismissed: s.surveyDismissed === true,
     setupDone: s.setupDone === true,
     workspaceOrder: Array.isArray(s.workspaceOrder)
       ? s.workspaceOrder.filter((id): id is string => typeof id === 'string')
@@ -545,5 +641,7 @@ export function hydratePreferences(stored: unknown, locale: Locale): Preferences
       : null,
     hireNoteSeen: s.hireNoteSeen === true,
     views: s.views ?? {},
+    projectViews: readProjectViews(s.projectViews),
+    activeViews: readStringMap(s.activeViews),
   };
 }

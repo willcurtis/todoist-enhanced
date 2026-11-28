@@ -48,10 +48,11 @@ export const createUiSlice: Slice<UiSlice> = (set, get) => ({
       message,
       undo: undo ? () => { void get().consumeUndo(id); } : undefined,
       tone: options?.tone,
+      action: options?.action,
     };
     set({ toasts: [...get().toasts, entry] });
     const stays = options?.tone === 'error' ? ERROR_TOAST_MS : undo ? UNDO_TOAST_MS : TOAST_MS;
-    setTimeout(() => get().dismissToast(entry.id), stays);
+    if (!options?.sticky) setTimeout(() => get().dismissToast(entry.id), stays);
   },
   dismissToast(id) {
     set({ toasts: get().toasts.filter((t) => t.id !== id) });
@@ -97,7 +98,7 @@ export const createUiSlice: Slice<UiSlice> = (set, get) => ({
     if (get().selectionAnchor !== id) set({ selectionAnchor: id });
   },
   selectRange(ids, additive) {
-    if (ids.length === 0) return;
+    if (ids.length === 0) { if (!additive) set({ selection: [], selectionAnchor: null }); return; }
     const next = additive ? [...new Set([...get().selection, ...ids])] : ids;
     set({ selection: next, selectionAnchor: ids[ids.length - 1] });
   },

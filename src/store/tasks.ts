@@ -1,3 +1,4 @@
+import { canAssign } from '@/domain/assignees';
 /** Tasks: creating, editing, ticking, recurring, deleting and restoring. */
 import { command, addItem, type Command, completeItem, deleteItem, newUuid, reorderItems, uncompleteItem, updateItem } from '@/api/commands';
 import * as idb from '@/db/idb';
@@ -11,12 +12,16 @@ import { translate } from '@/i18n';
 import { byChildOrder, keyBetween, keysInOrder } from '@/domain/orderKey';
 import {
   UNDO_TOAST_MS, advanceDemoRecurrence, branchOf, deletionRoots, hidePending, patchItem, pendingDeletes,
-  restoreOrder, schedulePersist, settleFromServer,
+  restoreOrder, schedulePersist, settleFromServer, subtasksToReset,
 } from './helpers';
-import type { Slice, TasksSlice } from './types';
+import { readResetSubtasks } from '@/api/userSettings';
+import type { AppState, Slice, TasksSlice } from './types';
 
 /** A subtask created with its parent: a title, and the labels it starts with. */
-interface NewSubtask { content: string; labels?: string[]; estimateMinutes?: number | null }
+interface NewSubtask {
+  content: string; labels?: string[]; estimateMinutes?: number | null;
+  priority?: 1 | 2 | 3 | 4; due?: Item['due'];
+}
 
 /**
  * One task as the screen draws it and the commands that create it.
@@ -83,7 +88,7 @@ function planTask(
     const { subtasks: _ignored, ...parentArgs } = args;
 
     const children = subtasks.map((subtask) => {
-      const { content, labels = [], estimateMinutes: minutes } = typeof subtask === 'string' ? { content: subtask } : subtask;
+      const { content, labels = [], estimateMinutes: minutes, priority, due } = typeof subtask === 'string' ? { content: subtask } as NewSubtask : subtask;
       const patch = minutes === undefined ? { labels } : estimatePatch({ labels }, minutes, storage);
       return {
         tempId: newUuid(),
@@ -92,6 +97,8 @@ function planTask(
           content,
           project_id: parentArgs.project_id,
           parent_id: tempId,
+          ...(priority ? { priority } : {}),
+          ...(due ? { due } : {}),
           ...patch,
         },
       };
@@ -105,8 +112,9 @@ function planTask(
         parent_id: tempId,
         content: String(child.args.content),
         description: '',
-        priority: 1,
-        due: null,
+        responsible_uid: null,
+        priority: (child.args.priority as 1 | 2 | 3 | 4 | undefined) ?? 1,
+        due: provisionalDue(child.args.due as Item['due']),
         deadline: null,
         labels: (child.args.labels as string[] | undefined) ?? [],
         duration: (child.args as Partial<Item>).duration ?? null,
@@ -239,14 +247,19 @@ export const createTasksSlice: Slice<TasksSlice> = (set, get) => ({
       return 'offline';
     }
   },
-  async addComment(itemId, content, attachment = null) {
+  async addComment(itemId, content, attachment = null, notify = []) {
     const text = content.trim();
     if ((!text && !attachment) || !get().snapshot.items[itemId]) return false;
     const tempId = newUuid();
     const mapping = await get().apply(
       [{
         type: 'note_add', uuid: newUuid(), temp_id: tempId,
-        args: { item_id: itemId, content: text, ...(attachment ? { file_attachment: attachment } : {}) },
+        args: {
+          item_id: itemId, content: text,
+          ...(attachment ? { file_attachment: attachment } : {}),
+          /* Who Todoist notifies, checked from a second account (#254). */
+          ...(notify.length > 0 ? { uids_to_notify: notify } : {}),
+        },
       }],
       (snapshot) => ({
         ...snapshot,
@@ -391,11 +404,13 @@ export const createTasksSlice: Slice<TasksSlice> = (set, get) => ({
        between dates and occasionally remain checked. */
     if (!item.checked && item.due?.is_recurring) {
       const demo = get().demo;
-      await get().apply([command('item_close', { id })], (snapshot) =>
-        demo ? advanceDemoRecurrence(snapshot, id) : patchItem(snapshot, id, { checked: true }));
+      const reset = await planReset(get, [item]);
+      await get().apply([command('item_close', { id }), ...reset.now.map(uncompleteItem)], (snapshot) =>
+        untick(demo ? advanceDemoRecurrence(snapshot, id) : patchItem(snapshot, id, { checked: true }), reset.now));
       /* Todoist's answer to the close is the task on its next date, unticked.
          A task still ticked here is one that answer did not carry. */
       await settleFromServer(get, id, (current) => current.checked);
+      await finishReset(get, reset);
       return;
     }
     const checked = !item.checked;
@@ -424,15 +439,17 @@ export const createTasksSlice: Slice<TasksSlice> = (set, get) => ({
     const recurring = items.filter((item) => item.due?.is_recurring);
     const plain = items.filter((item) => !item.due?.is_recurring);
     const demo = get().demo;
+    const reset = await planReset(get, recurring);
 
     const done = get().apply(
       [
         ...recurring.map((item) => command('item_close', { id: item.id })),
+        ...reset.now.map(uncompleteItem),
         ...plain.map((item) => completeItem(item.id)),
       ],
-      (current) => items.reduce((acc, item) => (item.due?.is_recurring && demo
+      (current) => untick(items.reduce((acc, item) => (item.due?.is_recurring && demo
         ? advanceDemoRecurrence(acc, item.id)
-        : patchItem(acc, item.id, { checked: true })), current),
+        : patchItem(acc, item.id, { checked: true })), current), reset.now),
     );
 
     /* One step back for the whole selection. A recurring task has already
@@ -453,6 +470,7 @@ export const createTasksSlice: Slice<TasksSlice> = (set, get) => ({
     await done;
     const stillTicked = recurring.find((item) => get().snapshot.items[item.id]?.checked);
     if (stillTicked) await settleFromServer(get, stillTicked.id, (current) => current.checked);
+    await finishReset(get, reset);
   },
   async removeTask(id) {
     await get().removeTasks([id]);
@@ -491,8 +509,7 @@ export const createTasksSlice: Slice<TasksSlice> = (set, get) => ({
       const pending = pendingDeletes.get(key);
       if (!pending) return;
       pendingDeletes.delete(key);
-      // Restore the baseline before apply checks durable storage. If the outbox
-      // is unavailable, the tasks stay visible and the error explains why.
+      // Give apply the original tasks so a storage or server refusal can restore them.
       const restored = { ...get().snapshot.items };
       for (const task of pending.items) restored[task.id] = task;
       set({ snapshot: { ...get().snapshot, items: restored } });
@@ -592,7 +609,20 @@ export const createTasksSlice: Slice<TasksSlice> = (set, get) => ({
     });
   },
   async createTask(args) {
-    await get().createTasks([args]);
+    return Boolean(await get().createTaskId(args));
+  },
+  /** The composer keeps this identity if attaching a comment needs a retry. */
+  async createTaskId(args) {
+    const { snapshot, prefs } = get();
+    if (typeof args.responsible_uid === 'string' && !canAssign(snapshot, String(args.project_id ?? snapshot.user?.inbox_project_id ?? ''), args.responsible_uid)) {
+      get().toast(translate(prefs.locale, 'assignee.invalid'));
+      return null;
+    }
+    const planned = planTask(snapshot, args, prefs.estimateStorage === 'duration' && canStoreDurations(snapshot.user) ? 'duration' : 'tag');
+    const tempId = Object.keys(planned.items)[0];
+    const mapping = await get().apply(planned.commands, (current) => ({ ...current, items: { ...current.items, ...planned.items } }));
+    const id = mapping[tempId] ?? tempId;
+    return get().snapshot.items[id] ? id : null;
   },
   /**
    * Several independent tasks, in one request (#152).
@@ -606,17 +636,24 @@ export const createTasksSlice: Slice<TasksSlice> = (set, get) => ({
   async createTasks(list) {
     const commands: Command[] = [];
     const created: Record<string, Item> = {};
+    const requested: string[] = [];
     for (const args of list) {
       const { snapshot } = get();
+      if (typeof args.responsible_uid === 'string' && !canAssign(snapshot, String(args.project_id ?? snapshot.user?.inbox_project_id ?? ''), args.responsible_uid)) {
+        get().toast(translate(get().prefs.locale, 'assignee.invalid'));
+        return false;
+      }
       const planned = planTask({ ...snapshot, items: { ...snapshot.items, ...created } }, args, get().prefs.estimateStorage === 'duration' && canStoreDurations(snapshot.user) ? 'duration' : 'tag');
+      requested.push(Object.keys(planned.items)[0]);
       commands.push(...planned.commands);
       Object.assign(created, planned.items);
     }
-    if (commands.length === 0) return;
-    await get().apply(commands, (current) => ({
+    if (commands.length === 0) return true;
+    const mapping = await get().apply(commands, (current) => ({
       ...current,
       items: { ...current.items, ...created },
     }));
+    return requested.some((id) => Boolean(get().snapshot.items[mapping[id] ?? id]));
   },
   async setTaskLabels(id, labels) {
     await get().updateTask(id, { labels });
@@ -693,4 +730,52 @@ function predictableFirstDay(rule: string): string | null {
   const read = ruleFromString(rule);
   if (!read || read.unit === 'month' || read.unit === 'year') return null;
   return firstDayOfRule(rule);
+}
+
+/**
+ * Subtasks to untick when recurring tasks are closed, when the account has
+ * "Reset sub-tasks" on. Todoist's apps send that reset themselves after the
+ * close; `item_close` alone leaves the subtasks ticked, so the next occurrence
+ * started with its checklist already done.
+ *
+ * Online, the reset waits for Todoist to accept the close (`later`): a close
+ * refused for its repeat rule is taken back on screen, and its checklist must
+ * stay as it was. Offline there is no answer to wait for, so the reset is
+ * queued right behind the close (`now`), in the same order Todoist's apps use.
+ */
+interface ResetPlan {
+  now: string[];
+  later: Array<{ parent: string; date: string | undefined; subtasks: string[] }>;
+}
+
+async function planReset(get: () => AppState, closed: Item[]): Promise<ResetPlan> {
+  const plan: ResetPlan = { now: [], later: [] };
+  if (closed.length === 0 || get().demo) return plan;
+  const items = get().snapshot.items;
+  const groups = closed
+    .map((parent) => ({ parent: parent.id, date: parent.due?.date, subtasks: subtasksToReset([parent.id], items) }))
+    .filter((group) => group.subtasks.length > 0);
+  if (groups.length === 0 || !(await readResetSubtasks())) return plan;
+  if (!navigator.onLine) plan.now = [...new Set(groups.flatMap((group) => group.subtasks))];
+  else plan.later = groups;
+  return plan;
+}
+
+async function finishReset(get: () => AppState, plan: ResetPlan): Promise<void> {
+  const items = get().snapshot.items;
+  const ids = [...new Set(plan.later
+    .filter(({ parent, date }) => {
+      /* Refused: put back unticked on its old date. Anything else (moved on,
+         still ticked while the answer is awaited, gone) is a close that holds. */
+      const current = items[parent];
+      return !current || current.checked || current.due?.date !== date;
+    })
+    .flatMap((group) => group.subtasks))]
+    .filter((id) => items[id]?.checked);
+  if (ids.length === 0) return;
+  await get().apply(ids.map(uncompleteItem), (snapshot) => untick(snapshot, ids));
+}
+
+function untick(snapshot: Snapshot, ids: string[]): Snapshot {
+  return ids.reduce((acc, id) => patchItem(acc, id, { checked: false }), snapshot);
 }

@@ -1,5 +1,7 @@
+import { collectionOf, idsTouchedBy } from '@/domain/commandTouches';
+export { collectionOf, idsTouchedBy } from '@/domain/commandTouches';
 /** What more than one slice of the store needs: pure helpers, and the module state they share. */
-import { addDays, addWeeks, nextDay, type Day } from 'date-fns';
+import { addDays, addWeeks, nextDay, startOfDay, type Day } from 'date-fns';
 import type { Command } from '@/api/commands';
 import * as idb from '@/db/idb';
 import type { QueuedCommand } from '@/db/idb';
@@ -31,7 +33,10 @@ export function advanceDemoRecurrence(snapshot: Snapshot, id: string): Snapshot 
   const named = weekdays.findIndex((words) => new RegExp(`${opener}(?:${words})\\b`).test(rule));
 
   let next: Date;
-  if (/\b(?:every day|daily|tous les jours|chaque jour|quotidien(?:ne)?)\b/.test(rule)) {
+  if (/\b(?:every|tous les|toutes les)!/.test(rule)) {
+    // "every! week": counted from the day it is ticked, not from the date it stood on.
+    next = addDays(startOfDay(new Date()), 7);
+  } else if (/\b(?:every day|daily|tous les jours|chaque jour|quotidien(?:ne)?)\b/.test(rule)) {
     next = addDays(current, 1);
   } else if (named >= 0) {
     // "every Monday": the next Monday after the date it stands on.
@@ -257,16 +262,23 @@ export function withPending(snapshot: Snapshot): Snapshot {
 export let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
 /** The copy waiting for its write, so a page that is being left can write it now. */
-let waiting: Snapshot | null = null;
+let waiting: { snapshot: Snapshot; ticket: ReturnType<typeof idb.reserveSnapshot> } | null = null;
 
-export function cancelPersist() {
+/** Forget a delayed snapshot and deletion callbacks before changing account. */
+export function cancelPendingSessionWork() {
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = null;
   waiting = null;
+  for (const pending of pendingDeletes.values()) clearTimeout(pending.timer);
+  pendingDeletes.clear();
 }
 
 export function schedulePersist(snapshot: Snapshot) {
-  waiting = snapshot;
+  const ticket = idb.reserveSnapshot();
+  // A later write will surface storage failures; avoid an unhandled rejection
+  // while a pending timer waits to run.
+  void ticket.catch(() => undefined);
+  waiting = { snapshot, ticket };
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = setTimeout(flushPersist, 400);
 }
@@ -283,9 +295,10 @@ export function schedulePersist(snapshot: Snapshot) {
 export function flushPersist() {
   if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
   if (!waiting) return;
-  const snapshot = withPending(waiting);
+  const snapshot = withPending(waiting.snapshot);
+  const ticket = waiting.ticket;
   waiting = null;
-  void idb.saveSnapshot(snapshot);
+  void idb.saveSnapshot(snapshot, ticket);
 }
 
 /**
@@ -342,12 +355,29 @@ export function explainFailure(error: string, locale: Locale): string {
  * kept, so a bulk edit that half worked is not mistaken for one that did
  * nothing or one that did everything.
  */
+/** Name a premium refusal only when this command actually set a deadline. */
+export function identifyDeadlineRefusals<T extends { uuid: string; error: string; errorTag?: string }>(failures: T[], commands: Command[]): T[] {
+  return failures.map((failure) => {
+    const command = commands.find((entry) => entry.uuid === failure.uuid);
+    return command?.args.deadline && /premium|pro plan|business plan/i.test(failure.error)
+      ? { ...failure, errorTag: 'DEADLINE_REQUIRES_PRO' }
+      : failure;
+  });
+}
+
 export function explainFailures(
-  failures: Array<{ error: string }>,
+  failures: Array<{ error: string; errorTag?: string; commandType?: string }>,
   total: number,
   locale: Locale,
 ): string {
-  const reason = explainFailure(failures[0].error, locale);
+  const failure = failures[0];
+  const reason = failure.errorTag === 'DEADLINE_REQUIRES_PRO'
+    ? (locale === 'fr' ? 'Todoist réserve les deadlines aux abonnements Pro et Business. La modification n’a pas été enregistrée.' : 'Todoist deadlines require Pro or Business. The change was not saved.')
+    : failure.errorTag === 'INVALID_DATE' && failure.commandType === 'item_close'
+    ? (locale === 'fr'
+      ? 'Todoist ne peut pas interpréter la répétition de cette tâche. Ouvrez-la dans Todoist et vérifiez sa règle de répétition avant de réessayer. La tâche n’a pas été terminée.'
+      : 'Todoist could not read this task’s repeat rule. Open the task in Todoist and check its repeat rule before trying again. The task was not completed.')
+    : explainFailure(failure.error, locale);
   const saved = total - failures.length;
   if (saved <= 0) return reason;
   return locale === 'fr'
@@ -356,35 +386,6 @@ export function explainFailures(
 }
 
 /** The collection a command acts on, read from its type. */
-export function collectionOf(type: string): 'items' | 'projects' | 'sections' | 'labels' | 'notes' | null {
-  if (type.startsWith('item_')) return 'items';
-  if (type.startsWith('project_')) return 'projects';
-  if (type.startsWith('section_')) return 'sections';
-  if (type.startsWith('label_')) return 'labels';
-  if (type.startsWith('note_')) return 'notes';
-  return null;
-}
-
-/** Every id a command changes, whatever shape its arguments take. */
-export function idsTouchedBy(cmd: Command): string[] {
-  const args = cmd.args as Record<string, unknown>;
-  const ids: string[] = [];
-  if (typeof args.id === 'string') ids.push(args.id);
-  for (const key of ['items', 'projects', 'sections']) {
-    const list = args[key];
-    if (Array.isArray(list)) {
-      for (const entry of list) {
-        if (entry && typeof (entry as { id?: unknown }).id === 'string') ids.push((entry as { id: string }).id);
-      }
-    }
-  }
-  for (const key of ['ids_to_orders', 'id_order_mapping']) {
-    const map = args[key];
-    if (map && typeof map === 'object') ids.push(...Object.keys(map));
-  }
-  return ids;
-}
-
 /**
  * Takes back, on screen, exactly what Todoist refused.
  *
@@ -432,6 +433,14 @@ export function revertRefused(
       next.filters = filters;
       continue;
     }
+    if (cmd.type === 'label_update' && typeof cmd.args.name === 'string') {
+      const id = String(cmd.args.id);
+      const old = before.labels[id]?.name;
+      const attempted = cmd.args.name;
+      if (old) for (const [key, item] of Object.entries(next.items)) {
+        next.items[key] = { ...item, labels: item.labels.map((name) => name === attempted ? old : name) };
+      }
+    }
     const collection = collectionOf(cmd.type);
     if (!collection) continue;
     const target = next[collection] as Record<string, unknown>;
@@ -450,4 +459,26 @@ export function patchItem(snapshot: Snapshot, id: string, args: Record<string, u
   const item = snapshot.items[id];
   if (!item) return snapshot;
   return { ...snapshot, items: { ...snapshot.items, [id]: { ...item, ...args } as Item } };
+}
+
+/** Todoist resets at most this many subtasks of a recurring task. */
+export const RESET_SUBTASKS_LIMIT = 30;
+
+/**
+ * The ticked subtasks of these recurring tasks that Todoist unticks when the
+ * series moves on and "Reset sub-tasks" is on. As Todoist's help describes it:
+ * direct subtasks only (deeper levels are left as they are), at most 30 per
+ * task, taken in the task's own order.
+ */
+export function subtasksToReset(ids: string[], items: Record<string, Item>): string[] {
+  const roots = new Set(ids);
+  const found: string[] = [];
+  for (const id of roots) {
+    const ticked = Object.values(items)
+      .filter((entry) => entry.parent_id === id && entry.checked && !entry.is_deleted && !roots.has(entry.id))
+      .sort((a, b) => a.child_order - b.child_order)
+      .slice(0, RESET_SUBTASKS_LIMIT);
+    found.push(...ticked.map((entry) => entry.id));
+  }
+  return found;
 }

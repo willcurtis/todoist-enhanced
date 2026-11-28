@@ -8,7 +8,8 @@ import { fileURLToPath, URL } from 'node:url';
  *
  * Apache applies them in production. `npm run preview` applies the same ones
  * here so a build can be checked against the policy before it is uploaded.
- * Keep the two in step.
+ * Cloudflare Workers serves the same policy from public/_headers. Keep all
+ * three in step.
  */
 const SECURITY_HEADERS = {
   'Content-Security-Policy': [
@@ -117,10 +118,26 @@ function oauthClientDocument(publicUrl: string): Plugin {
   };
 }
 
+/**
+ * Hugeicons draws its paths with five decimals. On a 24px grid two are far
+ * below what an eye can tell, and they shorten the icons we ship by about a
+ * quarter once compressed.
+ */
+function roundHugeiconsPaths(): Plugin {
+  return {
+    name: 'round-hugeicons-paths',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!/[\\/]@hugeicons[\\/]core-free-icons[\\/]dist[\\/]esm[\\/][^\\/]+\.js$/.test(id)) return null;
+      return code.replace(/\bd: "([^"]+)"/g, (_all, path: string) => `d: "${path.replace(/-?\d+\.\d{3,}/g, (n) => String(Number(Number(n).toFixed(2))))}"`);
+    },
+  };
+}
+
 export default defineConfig({
   // Relative base so the build can be dropped into any subfolder on Infomaniak.
   base: './',
-  server: { host: '127.0.0.1', port: 5192, strictPort: true },
+  server: { host: '127.0.0.1', port: 5192, strictPort: true, watch: { ignored: ['**/test-results*/**', '**/playwright-report/**'] } },
   preview: { headers: SECURITY_HEADERS },
   define: APP_DEFINE,
   resolve: {
@@ -128,10 +145,13 @@ export default defineConfig({
   },
   plugins: [
     react(),
+    roundHugeiconsPaths(),
     staticHostPolicy(),
     oauthClientDocument(PUBLIC_URL),
     VitePWA({
-      registerType: 'autoUpdate',
+      /* The app decides when a new build takes over (src/lib/appUpdate.ts):
+         only after the person chooses Reload. */
+      registerType: 'prompt',
       includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
       /* The service worker is a build artefact only. The plugin can serve a
          development one, but under this app's relative `base` it fails to
@@ -176,9 +196,8 @@ export default defineConfig({
         // The share card is fetched by link scrapers, never by the app. There
         // is no reason to spend a fifth of the offline cache on it.
         globIgnores: ['og-image.png'],
-        // A new build takes effect on the next reload instead of sitting behind
-        // the old one until every tab has been closed.
-        skipWaiting: true,
+        // The new worker waits for the page's go-ahead (SKIP_WAITING from
+        // registerSW), then claims every tab, so no tab runs on two builds.
         clientsClaim: true,
         cleanupOutdatedCaches: true,
         // The Todoist API is never cached: the app owns its own offline cache in IndexedDB.

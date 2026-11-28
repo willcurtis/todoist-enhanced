@@ -123,7 +123,7 @@ test('#166 a selection dragged inside a task becomes its subtasks, in order, and
   await go(page, '#/project/personal');
   await page.getByRole('button', { name: 'Display' }).click();
   await page.locator('.panelgrid .fselect-face').nth(1).click();
-  await page.getByRole('option', { name: 'Manual' }).click();
+  await page.getByRole('option', { name: /^(Manual order|Default)/ }).click();
   await page.keyboard.press('Escape');
   const before = await ids(page);
   expect(before.length).toBeGreaterThanOrEqual(4);
@@ -168,7 +168,7 @@ test.describe('#165 subtasks reorder by drag where they are listed', () => {
       .filter((r) => (r as HTMLElement).dataset.depth)
       .map((r) => (r as HTMLElement).dataset.taskId ?? ''));
 
-  for (const [name, hash] of [['a project', '#/project/site'], ['My week', '#/week']] as const) {
+  for (const [name, hash] of [['a project', '#/project/site'], ['This week', '#/week']] as const) {
     test(`in ${name}`, async ({ demo: page }) => {
       await go(page, hash);
       const subs = await subtaskIds(page);
@@ -253,7 +253,10 @@ test.describe('#165 subtasks reorder by drag where they are listed', () => {
     await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
     await page.mouse.down();
     await page.mouse.move(handle.x - 20, handle.y + 4, { steps: 4 });
-    await page.mouse.move(handle.x - 80, handle.y + 4, { steps: 8 });
+    // Stay in the workspace: crossing into a sidebar destination is a move,
+    // not an outdent (the branded sidebar puts Someday at this height).
+    const workspace = (await page.locator('.workspace').boundingBox())!;
+    await page.mouse.move(Math.max(workspace.x + 10, handle.x - 80), handle.y + 4, { steps: 8 });
     await page.waitForTimeout(150);
     await page.mouse.up();
 
@@ -284,9 +287,9 @@ const openKickoff = async (page: Page) => {
 test.describe('#157 a checklist in the description', () => {
   test('shows the lines as boxes, ticks in place, and a row never shows raw markers', async ({ demo: page }) => {
     await go(page, '#/week');
-    // The row's own preview skips the checklist lines: only the text before them.
+    // The row's own preview skips the checklist lines, and follows the text with the items still to tick (#393).
     const preview = row(page, 'Prepare the kick-off meeting').locator('.tdesc');
-    await expect(preview).toHaveText('Before the call:');
+    await expect(preview).toHaveText('Before the call: Walk through the plan, List the decisions needed');
     await expect(row(page, 'Prepare the kick-off meeting')).not.toContainText('[ ]');
 
     await openKickoff(page);
@@ -353,7 +356,7 @@ test.describe('#157 a checklist in the description', () => {
     await expect(items).toHaveCount(4);
 
     // Saved with Escape: leaving the field saves it, as it always did.
-    await page.keyboard.press('Escape');
+    await dialog.locator('.titleactions .primary').click();
     await expect(dialog.locator('.descedit')).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Checklist' }).getByRole('checkbox')).toHaveCount(4);
     await expect(dialog.locator('.descview')).toContainText('Send the agenda');
@@ -510,7 +513,7 @@ test.describe('#174 and #172 the dashboard', () => {
     await page.locator('.periodbar .spanbar button', { hasText: /^Quarter$/ }).click();
     await expect(page.getByRole('heading', { name: 'Completed per month' })).toBeVisible();
     const total = Number((await page.locator('.metric-card').first().locator('.stat-value').innerText()).trim());
-    const bars = await page.locator('[data-card="trend"] .slot, [data-card="trend"] [role="img"]').count();
+    const bars = await page.locator('[data-card="trend"] .barslot').count();
     expect(bars).toBeGreaterThan(0);
     expect(total).toBeGreaterThan(0);
     // Half width for a quarter's heatmap, the whole row for a year's.

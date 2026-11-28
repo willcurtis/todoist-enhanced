@@ -1,16 +1,25 @@
+import { useDataSnapshot } from '@/hooks/useDataSnapshot';
+import { defaultViewPrefs, type SortKey } from '@/domain/types';
+import { SORT_ICON } from '@/components/DisplayMenu';
+import { viewPrefs } from '@/store/prefs';
+import { AssigneeFilter } from '@/components/AssigneeFilter';
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from './Icon';
 import { useT } from '@/hooks/useT';
 import { useStore } from '@/store/store';
 import { PERSONAL_WORKSPACE } from '@/store/selectors';
-import {
-  EISENHOWER_PRIORITIES,
-  EISENHOWER_URGENCY_RULES,
-  type EisenhowerPriority,
-  type EisenhowerUrgencyRule,
-  type MatrixLayout,
-} from '@/store/prefs';
+import { Select } from './Select';
+import { WorkspaceFilter } from './WorkspaceFilter';
+import { MATRIX_HORIZONS, type MatrixHorizon } from '@/store/prefs';
 import type { TranslationKey } from '@/i18n';
+import { PanelSheet } from '@/components/SheetChrome';
+import { MatrixLayoutToggle, MatrixRules, useGlobalMatrix } from '@/components/MatrixRules';
+
+/** The sorts that mean something across every project: not manual order, which belongs to one list. */
+const MATRIX_SORTS: SortKey[] = [
+  'smart', 'priority', 'due', 'deadline', 'project', 'added-desc', 'added-asc',
+  'estimate-asc', 'estimate-desc', 'alphabetical',
+];
 
 /**
  * The matrix uses the same Display surface as every task view, while keeping
@@ -21,17 +30,21 @@ export function EisenhowerDisplayMenu() {
   const { t } = useT();
   const prefs = useStore((s) => s.prefs);
   const setPrefs = useStore((s) => s.setPrefs);
-  const snapshot = useStore((s) => s.snapshot);
+  const snapshot = useDataSnapshot();
+  const scope = useGlobalMatrix();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
-  const workspaces = Object.values(snapshot.workspaces);
+  const workspaceSelection = viewPrefs(prefs, 'matrix').filters.workspaces;
+  const workspaceChanged = workspaceSelection.length > 0 && ![PERSONAL_WORKSPACE, ...Object.keys(snapshot.workspaces)].every((id) => workspaceSelection.includes(id));
   /* Matrix or list is how the page is drawn, not a setting on what it
      shows: like list or board on the other pages, it does not count. */
-  const changed = Number(prefs.eisenhowerUrgent.join('|') !== 'overdue|today')
+  const view = viewPrefs(prefs, 'matrix');
+  const base = defaultViewPrefs('matrix');
+  const changed = Number(view.sort !== base.sort) + Number(view.filters.showSubtasks !== base.filters.showSubtasks) + Number(JSON.stringify(viewPrefs(prefs, 'matrix').filters.assignees) !== JSON.stringify(defaultViewPrefs('matrix').filters.assignees)) + Number(prefs.eisenhowerUrgent.join('|') !== 'overdue|today')
     + Number(prefs.eisenhowerImportant.join('|') !== '1|2')
-    + Number(prefs.eisenhowerShowFuture)
+    + Number(prefs.eisenhowerHorizon !== 'week')
     + Number(prefs.eisenhowerIncludeSomeday)
-    + Number(prefs.eisenhowerWorkspace !== null);
+    + Number(workspaceChanged || prefs.eisenhowerWorkspace !== null);
 
   useEffect(() => {
     if (!open) return;
@@ -49,27 +62,18 @@ export function EisenhowerDisplayMenu() {
     };
   }, [open]);
 
-  const reset = () => setPrefs({
+  const reset = () => {
+    useStore.getState().setViewPrefs('matrix', defaultViewPrefs('matrix'));
+    setPrefs({
     eisenhowerLayout: 'matrix',
     eisenhowerUrgent: ['overdue', 'today'],
     eisenhowerImportant: [1, 2],
     eisenhowerShowFuture: false,
+    eisenhowerHorizon: 'week',
     eisenhowerIncludeSomeday: false,
     eisenhowerWorkspace: null,
   });
-
-  const toggleUrgent = (rule: EisenhowerUrgencyRule) => setPrefs({
-    eisenhowerUrgent: prefs.eisenhowerUrgent.includes(rule)
-      ? prefs.eisenhowerUrgent.filter((value) => value !== rule)
-      : EISENHOWER_URGENCY_RULES.filter((value) =>
-        value === rule || prefs.eisenhowerUrgent.includes(value)),
-  });
-  const toggleImportant = (priority: EisenhowerPriority) => setPrefs({
-    eisenhowerImportant: prefs.eisenhowerImportant.includes(priority)
-      ? prefs.eisenhowerImportant.filter((value) => value !== priority)
-      : EISENHOWER_PRIORITIES.filter((value) =>
-        value === priority || prefs.eisenhowerImportant.includes(value)),
-  });
+  };
 
   return (
     <div className="displaywrap" ref={ref}>
@@ -77,43 +81,44 @@ export function EisenhowerDisplayMenu() {
         className="btn"
         aria-expanded={open}
         aria-haspopup="dialog"
+        aria-label={t('toolbar.display')}
         onClick={() => setOpen((value) => !value)}
       >
         <Icon name="sliders" />
-        {t('toolbar.display')}
+        <span className="tb-label">{t('toolbar.display')}</span>
         {changed > 0 && <span className="displaycount">{changed}</span>}
       </button>
 
       {open && (
-        <div className="popover displaypanel anchor-right" role="dialog" aria-label={t('toolbar.display')}>
+        <PanelSheet className="popover displaypanel anchor-right" label={t('toolbar.display')} onClose={() => setOpen(false)}>
           <div className="panelhead">
             <h5>{t('toolbar.display')}</h5>
             <button className="resetbtn" onClick={reset}>{t('toolbar.resetAll')}</button>
           </div>
 
-          <div className="segmented">
-            {(['list', 'matrix'] as MatrixLayout[]).map((layout) => (
-              <button
-                key={layout}
-                aria-pressed={prefs.eisenhowerLayout === layout}
-                onClick={() => setPrefs({ eisenhowerLayout: layout })}
-              >
-                <Icon name={layout === 'list' ? 'list' : 'dashboard'} size="sm" />
-                <small>{t(`matrix.layout.${layout}` as TranslationKey)}</small>
-              </button>
-            ))}
-          </div>
+          <WorkspaceFilter viewKey="matrix" />
+          <AssigneeFilter viewKey="matrix" />
+          <MatrixLayoutToggle scope={scope} />
+
+          <hr />
+          <h5>{t('toolbar.sortBy')}</h5>
+          <Select ariaLabel={t('toolbar.sortBy')} value={view.sort}
+            options={MATRIX_SORTS.map((sort) => ({ value: sort, label: t(`sort.${sort}` as TranslationKey), icon: SORT_ICON[sort] }))}
+            onChange={(sort) => useStore.getState().setViewPrefs('matrix', { sort: sort as SortKey })} />
 
           <hr />
           <h5>{t('matrix.visible')}</h5>
+          <Select ariaLabel={t('matrix.dateHorizon')} value={prefs.eisenhowerHorizon}
+            options={MATRIX_HORIZONS.map(value => ({ value, label: t(`matrix.horizon.${value}` as TranslationKey), face: `${t('matrix.dateHorizon')}: ${t(`matrix.horizon.${value}` as TranslationKey)}` }))}
+            onChange={value => setPrefs({ eisenhowerHorizon: value as MatrixHorizon })} />
           <div className="panelrow">
-            <span>{t('matrix.showFuture')}</span>
+            <span>{t('filter.showSubtasks')}</span>
             <button
               className="switch"
               role="switch"
-              aria-checked={prefs.eisenhowerShowFuture}
-              aria-label={t('matrix.showFuture')}
-              onClick={() => setPrefs({ eisenhowerShowFuture: !prefs.eisenhowerShowFuture })}
+              aria-checked={view.filters.showSubtasks}
+              aria-label={t('filter.showSubtasks')}
+              onClick={() => useStore.getState().setViewPrefs('matrix', { filters: { ...view.filters, showSubtasks: !view.filters.showSubtasks } })}
             />
           </div>
           <div className="panelrow">
@@ -127,69 +132,9 @@ export function EisenhowerDisplayMenu() {
             />
           </div>
 
-          {/* "My projects" isn't a workspace Todoist hands back — it's the
-              absence of one — so this has nothing to offer it against until
-              the account has added a real workspace. */}
-          {workspaces.length > 0 && (
-            <>
-              <h5>{t('filter.workspaces')}</h5>
-              <div className="segmented small">
-                <button
-                  aria-pressed={prefs.eisenhowerWorkspace === null}
-                  onClick={() => setPrefs({ eisenhowerWorkspace: null })}
-                >
-                  <small>{t('filter.any')}</small>
-                </button>
-                <button
-                  aria-pressed={prefs.eisenhowerWorkspace === PERSONAL_WORKSPACE}
-                  onClick={() => setPrefs({ eisenhowerWorkspace: PERSONAL_WORKSPACE })}
-                >
-                  <small>{t('nav.myProjects')}</small>
-                </button>
-                {workspaces.map((workspace) => (
-                  <button
-                    key={workspace.id}
-                    aria-pressed={prefs.eisenhowerWorkspace === workspace.id}
-                    onClick={() => setPrefs({ eisenhowerWorkspace: workspace.id })}
-                  >
-                    <small>{workspace.name}</small>
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
 
-          {/* Toggle pills, like the filters of every other Display panel (#23). */}
-          <h5>{t('matrix.urgent')}</h5>
-          <div className="chiprow">
-            {EISENHOWER_URGENCY_RULES.map((rule) => (
-              <button
-                key={rule}
-                className="chip"
-                aria-pressed={prefs.eisenhowerUrgent.includes(rule)}
-                onClick={() => toggleUrgent(rule)}
-              >
-                {t(`matrix.urgent.${rule}` as TranslationKey)}
-              </button>
-            ))}
-          </div>
-
-          <h5>{t('matrix.important')}</h5>
-          <div className="chiprow">
-            {EISENHOWER_PRIORITIES.map((priority) => (
-              <button
-                key={priority}
-                className="chip"
-                aria-pressed={prefs.eisenhowerImportant.includes(priority)}
-                onClick={() => toggleImportant(priority)}
-              >
-                <span className="flagdot" style={{ background: `var(--p${priority})` }} />
-                P{priority}
-              </button>
-            ))}
-          </div>
-          <p className="displayhelp">{t('matrix.settings.help')}</p>
-        </div>
+          <MatrixRules scope={scope} />
+        </PanelSheet>
       )}
     </div>
   );

@@ -7,6 +7,7 @@ import type { Locale } from '@/i18n';
 import type { DropTarget } from '@/domain/dnd';
 import type { DustLedger } from '@/domain/views';
 import type { Preferences } from './prefs';
+import type { ProjectViewTab } from '@/domain/projectViews';
 
 export type SyncState = 'idle' | 'loading' | 'syncing' | 'error' | 'offline';
 
@@ -21,6 +22,8 @@ export interface Toast {
    * other toast waits for its turn.
    */
   tone?: 'error';
+  /** A button of its own that is not an undo, such as Reload after an update. */
+  action?: { label: string; run: () => void };
 }
 
 /**
@@ -71,6 +74,9 @@ export interface AppState {
   prefs: Preferences;
   syncState: SyncState;
   syncError: string | null;
+  /** Account settings have been read successfully during this session. */
+  settingsChecked: boolean;
+  settingsUnavailable: boolean;
   pendingCount: number;
   toasts: Toast[];
   /** The most recent reversible changes, newest last. */
@@ -113,6 +119,12 @@ export interface AppState {
   /* Preferences */
   setPrefs: (patch: Partial<Preferences>) => void;
   setViewPrefs: (viewKey: string, patch: Partial<ViewPrefs>) => void;
+  /** Replaces a project's saved views (their names and order); null puts it back to its single default view (#333). */
+  setProjectViews: (projectId: string, tabs: ProjectViewTab[] | null) => void;
+  /** Remembers which saved view a project was last opened on, on this device. */
+  setActiveView: (projectId: string, viewId: string) => void;
+  /** Forgets the settings kept for the views that were deleted. */
+  removeViewPrefs: (viewKeys: string[]) => void;
   setLocale: (locale: Locale) => void;
   /** Creates or updates the hidden Todoist task that is canonical for preferences. */
   /**
@@ -130,6 +142,8 @@ export interface AppState {
    */
   apply: (
     commands: Command[], optimistic: (snapshot: Snapshot) => Snapshot,
+    /** `inTurn`: called from inside another write's answer, which already holds the turn (#468). */
+    options?: { inTurn?: boolean },
   ) => Promise<Record<string, string>>;
   /**
    * Whether the first-run dialog is up.
@@ -147,14 +161,17 @@ export interface AppState {
   /** Invites by e-mail; `role` only means something in a team workspace. */
   shareProject: (projectId: string, email: string, role?: string) => Promise<void>;
   removeCollaborator: (projectId: string, email: string) => Promise<void>;
+  /** Changes what a member may do in a workspace project. */
+  changeRole: (projectId: string, userId: string, role: string) => Promise<void>;
   /** Leaves a project somebody else shared: drops it from the snapshot once Todoist agrees. */
   leaveProject: (projectId: string) => Promise<void>;
   /** Assigns a task to a collaborator of its project, or to nobody. */
+  loadProjectPeople: (projectId: string, force?: boolean) => Promise<void>;
   assignTask: (itemId: string, userId: string | null) => Promise<void>;
   updateTask: (id: string, args: Record<string, unknown>) => Promise<void>;
   /** Posts a comment on a task, with a file already uploaded when there is one. */
   /** False when Todoist refused it, so the field can give the draft back. */
-  addComment: (itemId: string, content: string, attachment?: NoteAttachment | null) => Promise<boolean>;
+  addComment: (itemId: string, content: string, attachment?: NoteAttachment | null, notify?: string[]) => Promise<boolean>;
   /** Rewrites a comment's text. */
   updateComment: (id: string, content: string) => Promise<void>;
   deleteComment: (id: string) => Promise<void>;
@@ -226,9 +243,10 @@ export interface AppState {
    * All of it or none of it: true when every task is now under the target.
    */
   nestMany: (ids: string[], parentId: string) => Promise<boolean>;
-  createTask: (args: Record<string, unknown>) => Promise<void>;
+  createTaskId: (args: Record<string, unknown>) => Promise<string | null>;
+  createTask: (args: Record<string, unknown>) => Promise<boolean>;
   /** Independent tasks, all in one request: the screen shows them at once. */
-  createTasks: (list: Array<Record<string, unknown>>) => Promise<void>;
+  createTasks: (list: Array<Record<string, unknown>>) => Promise<boolean>;
   moveTask: (id: string, target: { project_id?: string; section_id?: string | null }) => Promise<void>;
   /**
    * Sends a task to a destination, by the same table drag and drop uses.
@@ -238,6 +256,7 @@ export interface AppState {
   sendTo: (id: string, target: DropTarget, destination: string | null) => Promise<void>;
   setTaskLabels: (id: string, labels: string[]) => Promise<void>;
   setTaskPriority: (id: string, priority: DisplayPriority) => Promise<void>;
+  renameLabel: (id: string, name: string) => Promise<void>;
   setLabelFavourite: (id: string, favourite: boolean) => Promise<void>;
   setLabelColour: (id: string, color: string) => Promise<void>;
   /** Deletes a tag in Todoist, which also takes it off every task. */
@@ -258,6 +277,8 @@ export interface AppState {
    * a label of its own — so it is created outright rather than left implied.
    */
   createLabel: (name: string, color?: string, favourite?: boolean) => Promise<void>;
+  /** A new tag and its first task in one go: the task carries it the moment it exists (#402). */
+  createLabelOn: (taskId: string, name: string) => Promise<string | null>;
   /** Puts the tags in this order, which is also the order of the sidebar's favourites. */
   reorderLabels: (ids: string[]) => Promise<void>;
   /**
@@ -296,8 +317,14 @@ export interface AppState {
     /** Places the new project next to an existing one instead of at the end. */
     anchor?: { siblingId: string; position: 'above' | 'below' } | null,
     /** The rest of what the sheet asks for, so creating and editing match. */
-    extra?: { description?: string; favourite?: boolean; parentId?: string | null; viewStyle?: 'list' | 'board'; access?: string },
+    extra?: { description?: string; favourite?: boolean; parentId?: string | null; folderId?: string | null; viewStyle?: 'list' | 'board'; access?: string },
   ) => Promise<string>;
+  /** Renames a team workspace folder (#463). */
+  renameFolder: (id: string, name: string) => Promise<void>;
+  /** Deletes an EMPTY team folder. A folder that still holds projects is left alone. */
+  deleteFolder: (id: string) => Promise<void>;
+  /** Files a workspace project in a folder, or takes it out with `null`. */
+  moveProjectToFolder: (id: string, folderId: string | null) => Promise<void>;
   /** Puts a project out of sight without destroying it. Todoist keeps the tasks. */
   archiveProject: (id: string) => Promise<void>;
   /** Deletes a project and everything in it. Todoist holds it for seven days. */
@@ -328,7 +355,7 @@ export interface AppState {
   duplicateSection: (id: string, name: string) => Promise<void>;
 
   /* Toasts */
-  toast: (message: string, undo?: () => void, options?: { tone?: 'error' }) => void;
+  toast: (message: string, undo?: () => void, options?: { tone?: 'error'; action?: { label: string; run: () => void }; sticky?: boolean }) => void;
   dismissToast: (id: string) => void;
 
   /* Undo */
@@ -387,11 +414,11 @@ export interface AppState {
 /** One slice of the store: its part of the state, built with the whole store's `set` and `get`. */
 export type Slice<T> = StateCreator<AppState, [], [], T>;
 
-export type SyncSlice = Pick<AppState, 'ready' | 'connected' | 'snapshot' | 'syncState' | 'syncError' | 'pendingCount' | 'demo' | 'resolvedIds' | 'signInError' | 'init' | 'connect' | 'startDemo' | 'disconnect' | 'refresh' | 'startPolling' | 'apply'>;
-export type CollabSlice = Pick<AppState, 'markNotifications' | 'answerInvitation' | 'shareProject' | 'removeCollaborator' | 'leaveProject' | 'assignTask'>;
+export type SyncSlice = Pick<AppState, 'ready' | 'connected' | 'snapshot' | 'syncState' | 'syncError' | 'settingsChecked' | 'settingsUnavailable' | 'pendingCount' | 'demo' | 'resolvedIds' | 'signInError' | 'init' | 'connect' | 'startDemo' | 'disconnect' | 'refresh' | 'startPolling' | 'apply'>;
+export type CollabSlice = Pick<AppState, 'markNotifications' | 'answerInvitation' | 'shareProject' | 'removeCollaborator' | 'changeRole' | 'leaveProject' | 'assignTask' | 'loadProjectPeople'>;
 export type DustSlice = Pick<AppState, 'dustKept' | 'keepInSomeday'>;
-export type PreferencesSlice = Pick<AppState, 'prefs' | 'walkthrough' | 'setPrefs' | 'setViewPrefs' | 'setLocale' | 'ensurePreferencesTask' | 'beginTourPreview' | 'endTourPreview' | 'setWalkthrough'>;
-export type TasksSlice = Pick<AppState, 'logbookEntry' | 'setLogbookEntry' | 'loadTask' | 'updateTask' | 'addComment' | 'updateComment' | 'deleteComment' | 'toggleReaction' | 'duplicateTask' | 'setRecurrence' | 'setEstimates' | 'toggleTask' | 'completeTasks' | 'removeTask' | 'removeTasks' | 'restoreTasks' | 'createTask' | 'createTasks' | 'setTaskLabels' | 'setTaskPriority' | 'skipOccurrence' | 'skipOccurrences' | 'reorderSubtasks'>;
+export type PreferencesSlice = Pick<AppState, 'prefs' | 'walkthrough' | 'setPrefs' | 'setViewPrefs' | 'setProjectViews' | 'setActiveView' | 'removeViewPrefs' | 'setLocale' | 'ensurePreferencesTask' | 'beginTourPreview' | 'endTourPreview' | 'setWalkthrough'>;
+export type TasksSlice = Pick<AppState, 'logbookEntry' | 'setLogbookEntry' | 'loadTask' | 'updateTask' | 'addComment' | 'updateComment' | 'deleteComment' | 'toggleReaction' | 'duplicateTask' | 'setRecurrence' | 'setEstimates' | 'toggleTask' | 'completeTasks' | 'removeTask' | 'removeTasks' | 'restoreTasks' | 'createTaskId' | 'createTask' | 'createTasks' | 'setTaskLabels' | 'setTaskPriority' | 'skipOccurrence' | 'skipOccurrences' | 'reorderSubtasks'>;
 export type TasksMoveSlice = Pick<AppState, 'sendTo' | 'sendManyTo' | 'updateMany' | 'moveMany' | 'nestMany' | 'moveTask'>;
-export type StructureSlice = Pick<AppState, 'createLabel' | 'setLabelFavourite' | 'setLabelColour' | 'deleteLabel' | 'setFilterFavourite' | 'createFilter' | 'updateFilter' | 'deleteFilter' | 'reorderFilters' | 'reorderLabels' | 'reorderProjects' | 'nestProject' | 'moveProjectToWorkspace' | 'createProject' | 'archiveProject' | 'deleteProject' | 'duplicateProject' | 'updateProjectFields' | 'createSection' | 'moveSection' | 'removeSection' | 'archiveSection' | 'moveSectionToProject' | 'duplicateSection' | 'updateSectionFields'>;
+export type StructureSlice = Pick<AppState, 'createLabel' | 'createLabelOn' | 'renameLabel' | 'setLabelFavourite' | 'setLabelColour' | 'deleteLabel' | 'setFilterFavourite' | 'createFilter' | 'updateFilter' | 'deleteFilter' | 'reorderFilters' | 'reorderLabels' | 'reorderProjects' | 'nestProject' | 'moveProjectToWorkspace' | 'createProject' | 'renameFolder' | 'deleteFolder' | 'moveProjectToFolder' | 'archiveProject' | 'deleteProject' | 'duplicateProject' | 'updateProjectFields' | 'createSection' | 'moveSection' | 'removeSection' | 'archiveSection' | 'moveSectionToProject' | 'duplicateSection' | 'updateSectionFields'>;
 export type UiSlice = Pick<AppState, 'toasts' | 'undoStack' | 'draggingTaskId' | 'draggingSectionId' | 'nesting' | 'outdenting' | 'draggingProjectId' | 'draggingTag' | 'selection' | 'selectionAnchor' | 'toast' | 'dismissToast' | 'pushUndo' | 'undo' | 'consumeUndo' | 'setDraggingSection' | 'setDraggingTag' | 'setNesting' | 'setOutdenting' | 'setDraggingProject' | 'sidePanel' | 'openSidePanel' | 'closeSidePanel' | 'hireNote' | 'setHireNote' | 'timeFilter' | 'setTimeFilter' | 'toggleSelection' | 'setSelectionAnchor' | 'selectRange' | 'clearSelection' | 'setDragging'>;

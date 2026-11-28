@@ -1,3 +1,4 @@
+import { ProjectedTask } from './ProjectedTask';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useDraggable, useDroppable } from '@dnd-kit/core';
 import { Icon } from './Icon';
@@ -9,11 +10,14 @@ import { useT } from '@/hooks/useT';
 import { useStore } from '@/store/store';
 import { TaskRow } from './TaskRow';
 import { SectionMenu } from './SectionMenu';
-import { formatDuration, effectiveEstimate } from '@/domain/estimates';
+import { formatDuration } from '@/domain/estimates';
+import { summariseLoad } from '@/domain/load';
 import type { Item } from '@/domain/types';
 
-interface TaskGroupProps {
+export interface TaskGroupProps {
   title?: string;
+  /** A control kept right after the title, outside the button that folds the group. */
+  titleExtra?: ReactNode;
   items: Item[];
   childrenOf: (id: string) => Item[];
   onOpen: (id: string) => void;
@@ -60,7 +64,7 @@ interface TaskGroupProps {
 }
 
 export function TaskGroup({
-  title, items, childrenOf, onOpen, tint, actions,
+  title, titleExtra, items, childrenOf, onOpen, tint, actions,
   showProject = true, showSection = false, defaultCollapsed = false, dropTarget, onAddTask, accent,
   sectionId, projectId, onRename, onDelete, reorderable, viewKey, keepWhenEmpty = false, lead, draggable = true,
   subtitle, dust = false, collapsible = true, cards = false,
@@ -78,6 +82,18 @@ export function TaskGroup({
   };
   const [menuOpen, setMenuOpen] = useState(false);
   const moreRef = useRef<HTMLButtonElement>(null);
+  /* A real section is dragged by its grip, and by its whole heading when there
+     is no room for a grip: held with a finger, or pulled with a mouse in a
+     narrow window (#360). */
+  const sectionDrag = useDraggable({ id: `section:${sectionId ?? ''}`, disabled: !sectionId });
+  const headPress = (event: React.PointerEvent<HTMLElement>) => {
+    const target = event.target as HTMLElement;
+    if (!sectionId || target.closest('.gcaret, .gmore, .sectiondrag')) return;
+    const touch = event.pointerType === 'touch';
+    /* A mouse pulling a heading is only for a narrow window, and never from a field it would select text in. */
+    if (!touch && (!window.matchMedia('(max-width: 720px)').matches || target.closest('textarea, input'))) return;
+    sectionDrag.listeners?.onPointerDown?.(event);
+  };
 
   // An empty derived grouping is noise. A real section is not: it is somewhere
   // you chose to make, and a section you just created has to be visible before
@@ -85,9 +101,12 @@ export function TaskGroup({
   // section: empty, it is still the only way to add a task outside them.
   if (items.length === 0 && !sectionId && !keepWhenEmpty && !(dropTarget && dragging)) return null;
 
-  const totalMinutes = items.reduce(
-    (acc, item) => acc + (effectiveEstimate(item, childrenOf).minutes ?? 0),
-    0,
+  const { taskCount, estimatedMinutes: totalMinutes } = summariseLoad(items, childrenOf, null);
+  const stats = (
+    <span className="gstats">
+      <span className="gcount">{t('metrics.tasks', { count: taskCount })}</span>
+      {totalMinutes > 0 && <span className="gtime">{formatDuration(totalMinutes, locale)}</span>}
+    </span>
   );
 
   // The meaning stays in the heading's colour rather than a panel behind it.
@@ -108,10 +127,21 @@ export function TaskGroup({
           carries the field you name it in. */}
       {(title || sectionId) && (
         <div className="gheadblock">
-        <div className="ghead">
+        <div className="ghead" ref={sectionId ? sectionDrag.setNodeRef : undefined} onPointerDown={sectionId ? headPress : undefined}>
           {/* A section is dragged by its own handle, so a click on the heading
               still collapses it. */}
-          {sectionId && <SectionHandle id={sectionId} label={t('section.move')} />}
+          {sectionId && (
+            <span
+              ref={sectionDrag.setActivatorNodeRef}
+              className="sectiondrag"
+              title={t('section.move')}
+              aria-label={t('section.move')}
+              {...sectionDrag.attributes}
+              {...sectionDrag.listeners}
+            >
+              <Icon name="drag" size="sm" />
+            </span>
+          )}
           {/* The caret sits in the gutter, left of the title, so the titles
               stay lined up with the tasks under them (#185) — on every group,
               a derived one as much as a real section. */}
@@ -121,16 +151,16 @@ export function TaskGroup({
               aria-expanded={!collapsed}
               aria-label={collapsed ? t('section.expand') : t('section.collapse')}
               title={collapsed ? t('section.expand') : t('section.collapse')}
+              data-tip-delay="900"
               onClick={() => setCollapsed((v) => !v)}
             >
               <Icon name="caret" size="sm" />
             </button>
           )}
-          <button
+          <div
             className="gtoggle"
-            aria-expanded={collapsible ? !collapsed : undefined}
             onClick={collapsible ? () => setCollapsed((v) => !v) : undefined}
-            style={collapsible ? undefined : { cursor: 'default' }}
+            style={collapsible ? { cursor: 'pointer', ...(titleExtra ? { flex: '0 1 auto' } : {}) } : { cursor: 'default' }}
           >
             {onRename && sectionId ? (
               <SectionName
@@ -145,11 +175,23 @@ export function TaskGroup({
             )}
             {subtitle && <span className="gsub">{subtitle}</span>}
             {/* The round count follows the title, then the time (#185). */}
-            <span className="gstats">
-              <span className="gcount">{t('metrics.tasks', { count: items.length })}</span>
-              {totalMinutes > 0 && <span className="gtime">{formatDuration(totalMinutes, locale)}</span>}
-            </span>
-          </button>
+            {!titleExtra && stats}
+          </div>
+          {/* A control after the title splits the toggle in two, so the chevron
+              sits against the name and the count still follows it. */}
+          {titleExtra && (
+            <>
+              {titleExtra}
+              <button
+                className="gtoggle"
+                tabIndex={-1}
+                aria-hidden="true"
+                onClick={collapsible ? () => setCollapsed((v) => !v) : undefined}
+              >
+                {stats}
+              </button>
+            </>
+          )}
           {actions && <span className="gactions">{actions}</span>}
           {sectionId ? (
             onDelete && projectId && (
@@ -191,7 +233,7 @@ export function TaskGroup({
       {!collapsed && lead}
 
       {!collapsed &&
-        items.map((item) => draggable ? (
+        items.map((item) => item.projection ? <ProjectedTask key={item.id} item={item} childrenOf={childrenOf} onOpen={onOpen} /> : draggable ? (
           <DraggableTask
             key={item.id}
             item={item}
@@ -251,7 +293,7 @@ export function TaskGroup({
      is in it, and what the list itself means for a task arriving from
      somewhere else. */
   const list = reorderable
-    ? { order: reorderable, ids: items.map((item) => item.id), target: dropTarget, viewKey, closed: mark === 'quick' }
+    ? { order: reorderable, ids: items.filter((item) => !item.projection).map((item) => item.id), target: dropTarget, viewKey, closed: mark === 'quick' }
     : null;
   const wrapped = (isOver: boolean) => (
     <RowListContext.Provider value={list}>{body(isOver)}</RowListContext.Provider>
@@ -406,19 +448,3 @@ export function SectionName({
   );
 }
 
-/** The grip a section is dragged by. */
-function SectionHandle({ id, label }: { id: string; label: string }) {
-  const { attributes, listeners, setNodeRef } = useDraggable({ id: `section:${id}` });
-  return (
-    <span
-      ref={setNodeRef}
-      className="sectiondrag"
-      title={label}
-      aria-label={label}
-      {...attributes}
-      {...listeners}
-    >
-      <Icon name="drag" size="sm" />
-    </span>
-  );
-}

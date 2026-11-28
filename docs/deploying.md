@@ -4,7 +4,7 @@
 
 Live URL: https://willcurtis.github.io/todoist-enhanced/
 
-The repository uses GitHub Actions as its Pages source. `.github/workflows/pages.yml` runs on pushes to `main` and manual dispatch. It runs type checking, lint, unit tests and focused browser smoke tests before publishing `dist/`. The full browser suite still contains the documented upstream saved-title test failure; the deployment smoke tests cover branding, task actions and mobile layout.
+The repository uses GitHub Actions as its Pages source. `.github/workflows/pages.yml` runs on pushes to `main` and manual dispatch. It runs type checking, lint, unit tests and focused browser smoke tests before publishing `dist/`. It then creates a fresh normal production build, without the legacy demo flag used by browser fixtures, and checks its bundle budget. The full browser suites retain the upstream limitations documented in `docs/FORK.md`; the deployment smoke tests cover branding, task actions and mobile layout.
 
 The workflow derives `PUBLIC_URL` from `actions/configure-pages`, so OAuth metadata matches the actual Pages address, including the repository subpath. `scripts/check-pages.mjs` checks that metadata, the manifest assets and retained licence before upload.
 
@@ -27,6 +27,6 @@ Rollback: revert the problematic commit on `main` and let the same checked workf
 
 The default build uses a local development address. It is not a public OAuth deployment. No production hostname is assumed by this fork.
 
-Rollback: retain the previous complete build and restore it as a unit. Do not remove the user's browser data as part of an asset rollback; it can contain queued edits. The PWA adopts a new build on reload.
+Rollback: retain the previous complete build and restore it as a unit. Do not remove the user's browser data as part of an asset rollback; it can contain queued edits. The PWA offers an update prompt; it activates the new build when the user chooses to reload.
 
 This fork is MIT licensed with original attribution retained; do not remove `LICENSE` or `NOTICE.txt` from redistribution.

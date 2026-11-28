@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { plainTitle, renderTitle, titleLinks } from './markdown';
 
 describe('task titles with links (#101)', () => {
+  it('decodes entities only in link labels without allowing markup', () => {
+    const html = renderTitle('[d&rsquo;organisation &#8211; &amp; &quot;x&quot; &lt;script&gt;](https://example.com/?a=1&b=2) `&rsquo;`');
+    expect(html).toContain('d’organisation – &amp; &quot;x&quot; &lt;script&gt;');
+    expect(html).toContain('href="https://example.com/?a=1&amp;b=2"');
+    expect(html).toContain('<code>&amp;rsquo;</code>');
+    expect(html).not.toContain('<script>');
+  });
   it('renders a Markdown link and a bare address as anchors that open a new tab', () => {
     const html = renderTitle('Read [the brief](https://example.com/a_b) and https://todoist.com/x');
     expect(html).toContain('<a href="https://example.com/a_b" target="_blank" rel="noopener noreferrer">the brief</a>');
@@ -15,6 +22,12 @@ describe('task titles with links (#101)', () => {
 
   it('reads as plain words where a title is text', () => {
     expect(plainTitle('Read [the brief](https://example.com) **now**')).toBe('Read the brief now');
+  });
+
+  it('shows decoded link labels as plain text while preserving literal entities elsewhere', () => {
+    expect(plainTitle('[d&rsquo;organisation &#8211; &lt;test&gt;](https://example.com) &rsquo;'))
+      .toBe('d’organisation – <test> &rsquo;');
+    expect(plainTitle('[&#x1f44b; &unknown;](https://example.com)')).toBe('👋 &unknown;');
   });
 
   it('lists the links a title carries, in order', () => {
@@ -78,5 +91,38 @@ describe('text that looks like an internal placeholder (#135)', () => {
   it('still renders a code span inside a link label', () => {
     expect(renderTitle('[`x`](https://example.com)'))
       .toContain('<a href="https://example.com" target="_blank" rel="noopener noreferrer"><code>x</code></a>');
+  });
+});
+
+describe('links to other apps (deep links)', () => {
+  it('renders a Markdown deep link as an anchor that hands over to the app', () => {
+    const html = renderTitle('[My note](upnote://x-callback-url/openNote?noteId=1&notebookId=2)');
+    expect(html).toContain('<a href="upnote://x-callback-url/openNote?noteId=1&amp;notebookId=2" rel="noopener noreferrer">My note</a>');
+    expect(html).not.toContain('target=');
+  });
+
+  it('reads Evernote, OneNote, Obsidian and Notion links, bare or labelled', () => {
+    for (const href of ['evernote:///view/1/s1/abc/abc/', 'onenote:https://d.docs.live.net/x', 'obsidian://open?vault=a', 'notion://www.notion.so/x']) {
+      expect(renderTitle(`[n](${href})`)).toContain('<a href=');
+    }
+    expect(titleLinks('See evernote:///view/1/s1/abc/ now')).toEqual([{ label: 'evernote:///view/1/s1/abc/', href: 'evernote:///view/1/s1/abc/' }]);
+  });
+
+  it('keeps web links in a new tab and code-running schemes as text', () => {
+    expect(renderTitle('[a](https://a.com)')).toContain('target="_blank"');
+    for (const bad of ['javascript:alert(1)', 'data:text/html,x', 'vbscript:x', 'file:///etc/passwd', 'JavaScript://%0aalert(1)']) {
+      expect(renderTitle(`[x](${bad})`)).not.toContain('<a');
+      expect(renderTitle(`go ${bad}`)).not.toContain('<a');
+    }
+  });
+
+  it('reads an app\'s bare scheme as the link that opens the app, but not an empty web address', () => {
+    expect(titleLinks('open applenotes:// now')).toEqual([{ label: 'applenotes://', href: 'applenotes://' }]);
+    expect(titleLinks('see https:// here')).toEqual([]);
+  });
+
+  it('keeps a long Spark link whole, with its encoded line breaks', () => {
+    const href = 'readdle-spark://bl=QTpqdWxlc3ZhbGVudGluYmVydG9saW5v%0D%0AMDk1Ny4zLmY2MzA4MjlhNTk0NmZiZjYu%3D';
+    expect(titleLinks(`Mail ${href}`)).toEqual([{ label: href, href }]);
   });
 });

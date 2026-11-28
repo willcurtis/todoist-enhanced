@@ -1,3 +1,9 @@
+import { SurveyBanner } from '@/components/SurveyBanner';
+import { matchesDashboardOpen } from '@/domain/dashboardFilters';
+import { viewPrefs } from '@/store/prefs';
+import { Select } from '@/components/Select';
+import { usePhone } from '@/hooks/usePhone';
+import { DashboardDisplayMenu } from '@/components/DashboardDisplayMenu';
 import { HireNote } from '@/components/HireNote';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { format } from 'date-fns';
@@ -8,6 +14,7 @@ import {
   StatTile, seriesColor, type BarDatum, type ContributionDatum,
   type SliceDatum,
 } from '@/components/charts';
+import { intlDate } from '@/lib/intl';
 import { DashboardGrid, type DashboardCardSpec } from '@/components/DashboardCards';
 import { cutLogbook, LOG_GROUPS, LOG_SORTS, type LogGroup, type LogSort } from '@/domain/logbook';
 import { useT } from '@/hooks/useT';
@@ -16,7 +23,7 @@ import { useData } from '@/hooks/useData';
 import { useCompleted } from '@/hooks/useCompleted';
 import { navigate, useRoute } from '@/hooks/useRoute';
 import { rootItems } from '@/store/selectors';
-import { completionBuckets, summariseInsights } from '@/domain/insights';
+import { completionBuckets, isCountableCompletion, summariseInsights } from '@/domain/insights';
 import {
   isDefaultDashboardOrder, moveDashboardCard, resolveDashboardOrder, type DashboardCardId,
 } from '@/domain/dashboard';
@@ -31,6 +38,7 @@ import { toDisplayPriority, type CompletedItem } from '@/domain/types';
 import type { TranslationKey } from '@/i18n';
 import { byChildOrder } from '@/domain/orderKey';
 import { plainTitle } from '@/domain/markdown';
+import { PanelSheet } from '@/components/SheetChrome';
 
 type Tab = 'overview' | 'logbook';
 
@@ -58,7 +66,7 @@ function firstBest(values: number[]): number {
 
 export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
   const { t, locale } = useT();
-  const { snapshot, items } = useData();
+  const phone = usePhone();
   const [period, setPeriod] = useState<Period>('week');
   /* Which occurrence of the period: 0 is the one holding today, -1 the one
      before. The arrows move it; picking a preset resets it. */
@@ -68,18 +76,23 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
   // logbook rather than landing on the overview and asking for a second click.
   const route = useRoute();
   const [tab, setTab] = useState<Tab>(route.id === 'logbook' ? 'logbook' : 'overview');
+  const dashboardPrefs = useStore(s => s.prefs);
+  const { snapshot, items } = useData(tab === 'overview' ? 'dashboard' : undefined);
 
   /* The initialiser above only runs on mount, so arriving from the menu while
      the page was already open left the tab where it was. */
   useEffect(() => {
+    /* Leaving for another page: this one stays on screen until the next is
+       drawn, and must not flip to its other tab meanwhile. */
+    if (route.view !== 'insights') return;
     setTab(route.id === 'logbook' ? 'logbook' : 'overview');
-  }, [route.id]);
+  }, [route.view, route.id]);
   const startDay = snapshot.user?.start_day ?? 1;
   const range = useMemo(
     () => rangeFor(period, offset, custom, startDay),
     [period, offset, custom, startDay],
   );
-  const { data: completed, previous, loading, error, retry } = useCompleted(range, true);
+  const { data: completed, previous, loading, error, retry, missingFilterData } = useCompleted(range, true, tab === 'overview' ? 'dashboard' : undefined);
 
   const pickPreset = (next: Period) => { setPeriod(next); setOffset(0); };
   /* Editing either date makes the range a custom one, starting from whatever
@@ -97,7 +110,12 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
   // The period after this one has not happened yet.
   const atPresent = rangeFor(period, offset + 1, custom, startDay).since > new Date();
 
-  const roots = useMemo(() => rootItems(items), [items]);
+  const roots = useMemo(() => {
+    const roots = rootItems(items);
+    if (tab !== 'overview') return roots;
+    const filters = viewPrefs(dashboardPrefs, 'dashboard').filters;
+    return roots.filter(item => matchesDashboardOpen(item, filters));
+  }, [items, tab, dashboardPrefs]);
   const summary = useMemo(
     () => summariseInsights(completed, roots, snapshot),
     [completed, roots, snapshot],
@@ -127,7 +145,7 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
      the summary cards, where they do not obscure individual days or hours. */
   const perBucket: BarDatum[] = useMemo(() => {
     if (grain === null) return [];
-    const buckets = completionBuckets(completed, range, grain);
+    const buckets = completionBuckets(completed.filter((item) => isCountableCompletion(item, snapshot)), range, grain);
     /* Every bar in the data colour, and the best one in the accent: the
        card's subtitle names it, and the bar it names is the one lit up. */
     const best = firstBest(buckets.map((bucket) => bucket.value));
@@ -138,7 +156,7 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
       value: bucket.value,
       current: index === best,
     }));
-  }, [completed, range, grain, intl]);
+  }, [completed, range, grain, intl, snapshot]);
 
   const byHour: BarDatum[] = useMemo(() => {
     const best = firstBest(summary.byHour);
@@ -227,16 +245,16 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
   /* Every selected day is loaded, including a full year. The grid can scroll
      horizontally rather than hiding the longest and most useful timeframe. */
   const contribution: ContributionDatum[] = useMemo(() => {
-    const counts = countByDay(completed);
+    const counts = countByDay(completed.filter((item) => isCountableCompletion(item, snapshot)));
     return daysOf(range).map((at) => {
       const key = format(at, 'yyyy-MM-dd');
       return {
         key,
-        label: new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short' }).format(at),
+        label: intlDate(intl, { day: 'numeric', month: 'short' }).format(at),
         value: counts.get(key) ?? 0,
       } satisfies ContributionDatum;
     });
-  }, [completed, range, intl]);
+  }, [completed, range, intl, snapshot]);
 
   const bestBucket = grain === 'month'
     ? perBucket.reduce<BarDatum | null>((best, bucket) => (!best || bucket.value > best.value ? bucket : best), null)
@@ -309,7 +327,7 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
                 : t('insights.noHistory'))
               : (bestDay
                 ? t('insights.bestDay', {
-                  day: new Intl.DateTimeFormat(intl, { weekday: 'long', day: 'numeric', month: 'short' }).format(new Date(`${bestDay.date}T12:00:00`)),
+                  day: intlDate(intl, { weekday: 'long', day: 'numeric', month: 'short' }).format(new Date(`${bestDay.date}T12:00:00`)),
                   tasks: tasksLabel(bestDay.count),
                 })
                 : t('insights.noHistory'))}
@@ -427,32 +445,36 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
   };
 
   return (
-    <div className="page wide">
+    <div className={`page wide${tab === 'overview' ? ' dashboard-page' : ''}`}>
       <div className="phead">
         <div>
           <h1 className="ptitle">{t(tab === 'logbook' ? 'insights.logbook' : 'nav.dashboard')}</h1>
-          <p className="psub">{t(tab === 'logbook' ? 'insights.logbookSub' : 'insights.dashboardSub')}</p>
+          {tab === 'logbook' && <p className="psub">{t('insights.logbookSub')}</p>}
         </div>
         <div className="pactions">
-          {/* The two pages are one subject: each points at the other. */}
-          <button className="btn" onClick={() => (tab === 'logbook' ? navigate('insights') : navigate('insights', 'logbook'))}>
-            <Icon name={tab === 'logbook' ? 'trend' : 'tasks'} size="sm" />
-            {t(tab === 'logbook' ? 'nav.dashboard' : 'insights.logbook')}
-          </button>
-          {tab === 'overview' && editing && (
-              <button className="btn" disabled={isDefaultDashboardOrder(order)} onClick={resetLayout}>
-                {t('dashboard.resetLayout')}
-              </button>
-            )}
-          {tab === 'overview' && (
-            <button className="btn" aria-pressed={editing} onClick={() => setEditing((on) => !on)}>
-              <Icon name={editing ? 'check' : 'sliders'} size="sm" />
-              {editing ? t('dashboard.doneEditing') : t('dashboard.editLayout')}
+          {tab === 'overview' && <>
+            <button className={`btn dash-layout-edit${editing ? ' is-editing' : ''}`}
+              aria-label={t(editing ? 'dashboard.doneEditing' : 'dashboard.editLayout')}
+              aria-pressed={editing} onClick={() => setEditing((on) => !on)}>
+              <Icon name={editing ? 'check' : 'edit'} size="sm" />
+              <span className="edit-layout-label">{t(editing ? 'dashboard.doneEditing' : 'dashboard.editLayout')}</span>
             </button>
-          )}
+            <DashboardDisplayMenu />
+          </>}
+          {/* The two pages are one subject: each points at the other. */}
+          <button className="btn" aria-label={t(tab === 'logbook' ? 'nav.dashboard' : 'insights.logbook')}
+            onClick={() => (tab === 'logbook' ? navigate('insights') : navigate('insights', 'logbook'))}>
+            <Icon name={tab === 'logbook' ? 'trend' : 'tasks'} size="sm" />
+            <span className="tb-label">{t(tab === 'logbook' ? 'nav.dashboard' : 'insights.logbook')}</span>
+          </button>
         </div>
       </div>
       <HireNote />
+      <SurveyBanner />
+      {tab === 'overview' && missingFilterData > 0 && <p role="status" className="displayhelp">{t('dashboard.incompleteFilterHistory', { count: missingFilterData })}</p>}
+      {tab === 'overview' && editing && <div className="dashboard-layout-tools">
+        <button className="btn" disabled={isDefaultDashboardOrder(order)} onClick={resetLayout}>{t('dashboard.resetLayout')}</button>
+      </div>}
 
       <div className="viewbar periodbar">
         <span className="pager">
@@ -504,6 +526,16 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
             </span>
           </span>
         )}
+        {/* Six words in a row do not fit a phone (the last one left the screen): one
+            control that opens the list, which reads top to bottom (#295). */}
+        {phone ? (
+          <Select
+            value={period}
+            ariaLabel={t('insights.span')}
+            options={SPANS.map((value) => ({ value, label: t(`insights.span.${value}` as TranslationKey), icon: 'calendar' as const }))}
+            onChange={(next) => pickSpan(next as Period)}
+          />
+        ) : (
         <div className="segmented small spanbar" role="group" aria-label={t('insights.span')}>
           {SPANS.map((value) => (
             <button
@@ -515,6 +547,7 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
             </button>
           ))}
         </div>
+        )}
         </div>
       </div>
 
@@ -550,9 +583,9 @@ export function InsightsView({ onOpen }: { onOpen?: (id: string) => void }) {
 
 function bucketLabel(at: Date, grain: Grain, intl: string, weekday = false): string {
   if (grain === 'month') {
-    return new Intl.DateTimeFormat(intl, { month: 'short' }).format(at);
+    return intlDate(intl, { month: 'short' }).format(at);
   }
-  return new Intl.DateTimeFormat(
+  return intlDate(
     intl,
     weekday ? { weekday: 'short' } : { day: 'numeric', month: 'short' },
   ).format(at);
@@ -626,7 +659,7 @@ function Logbook({ completed, onOpen }: { completed: CompletedItem[]; onOpen?: (
       : cut.priority !== null
         ? `P${cut.priority}`
         : cut.at !== null && group === 'month'
-          ? new Intl.DateTimeFormat(locale === 'fr' ? 'fr-FR' : 'en-GB', { month: 'long', year: 'numeric' }).format(cut.at)
+          ? intlDate(locale === 'fr' ? 'fr-FR' : 'en-GB', { month: 'long', year: 'numeric' }).format(cut.at)
           : cut.at !== null ? formatRelativeDay(cut.at, locale) : '—';
     return { ...cut, title };
   }), [filtered, group, sort, snapshot.projects, locale]);
@@ -677,7 +710,7 @@ function Logbook({ completed, onOpen }: { completed: CompletedItem[]; onOpen?: (
           </button>
 
           {filtersOpen && (
-            <div className="popover displaypanel anchor-left" role="dialog" aria-label={t('logbook.filters')}>
+            <PanelSheet className="popover displaypanel anchor-left" label={t('logbook.filters')} onClose={() => setFiltersOpen(false)}>
               <div className="panelhead">
                 <h5>{t('filter.priorities')}</h5>
                 {activeFilters > 0 && (
@@ -718,7 +751,7 @@ function Logbook({ completed, onOpen }: { completed: CompletedItem[]; onOpen?: (
                   </button>
                 ))}
               </div>
-            </div>
+            </PanelSheet>
           )}
         </div>
 

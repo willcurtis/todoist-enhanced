@@ -1,12 +1,15 @@
+import { isUncompletable } from '@/domain/types';
+import { STEPS, stepOf, type Step } from '@/domain/steps';
+import { matchesAssignee, assigneeName } from '@/domain/assignees';
 import {
-  toDisplayPriority,
+  displayTaskContent, toDisplayPriority,
   type GroupKey, type Item, type Project, type Snapshot,
   type SortKey, type ViewFilters,
 } from '@/domain/types';
 import { estimateOf, effectiveEstimate } from '@/domain/estimates';
-import { dueDate } from '@/domain/dates';
-import { startOfMonth, startOfWeek } from 'date-fns';
-import { bucketOf, hasLabel, isOpen, splitQuick } from '@/domain/views';
+import { dueDate, deadlineDate, hasTime } from '@/domain/dates';
+import { differenceInCalendarDays, startOfMonth, startOfWeek, startOfYear } from 'date-fns';
+import { bucketOf, hasLabel, isOpen, isQuick, splitQuick } from '@/domain/views';
 import type { RowOrder } from '@/domain/dnd';
 import { PREFERENCES_TASK_CONTENT } from './prefs';
 import { byChildOrder, byLabelOrder, bySectionOrder } from '@/domain/orderKey';
@@ -53,7 +56,10 @@ export function openItems(snapshot: Snapshot): Item[] {
 }
 
 /** Top-level tasks only: subtasks are rendered under their parent, not beside it. */
-export const rootItems = (items: Item[]): Item[] => items.filter((i) => !i.parent_id);
+export const rootItems = (items: Item[]): Item[] => {
+  const visible = new Set(items.map((item) => item.id));
+  return items.filter((item) => !item.parent_id || !visible.has(item.parent_id));
+};
 
 /**
  * The roots of a date page (My week, Today, Upcoming): the top-level tasks,
@@ -62,18 +68,91 @@ export const rootItems = (items: Item[]): Item[] => items.filter((i) => !i.paren
  * tomorrow, or under a parent with no date, has to be found on today. On the
  * same day it stays nested under its parent, so nothing is listed twice. It
  * stays under the parent on the parent's day as well: that is where it belongs.
+ *
+ * A page grouped by an attribute of the task (priority, tag, project…) asks
+ * for the same of a subtask whose value differs from its parent's (#405):
+ * Todoist counts every task in its own group, so a P2 subtask under a P4
+ * parent is listed in P2 and, nested, under its parent.
  */
-export function datedRoots(items: Item[], snapshot: Snapshot): Item[] {
+export function datedRoots(
+  items: Item[],
+  snapshot: Snapshot,
+  group: GroupKey = 'none',
+  options: { subtasks?: boolean; layout?: boolean; quick?: boolean } = {},
+): Item[] {
+  /* "Show subtasks" off puts away the ones nested under a parent and the ones listed alone. */
+  if (options.subtasks === false) return rootItems(items);
   const now = new Date();
-  /* A day, or the overdue pile (overdue tasks share one block), or nothing. */
-  const dayOf = (item: Item) => !item.due ? '' : bucketOf(item, now) === 'overdue' ? 'overdue' : item.due.date.slice(0, 10);
+  const visible = new Set(items.map((item) => item.id));
+  /* A day, or the overdue pile (overdue tasks share one block), or the week's
+     flexible block, or nothing. */
+  const dayOf = (item: Item) => bucketOf(item, now) === 'overdue' ? 'overdue' : item.due ? item.due.date.slice(0, 10) : bucketOf(item, now);
+  /* The fixed layout of the week page also splits a day into Quick, untimed and timed. */
+  const columnOf = (item: Item) => options.layout ? `${options.quick === true && isQuick(item)}|${hasTime(item.due)}` : '';
   return items.filter((item) => {
-    if (!item.parent_id) return true;
-    if (!item.due) return false;
+    if (!item.parent_id || !visible.has(item.parent_id)) return true;
+    /* No date and no `week` tag: it is on none of these pages, wherever it is drawn. */
+    if (!item.due && bucketOf(item, now) === 'someday') return false;
     for (let id: string | null | undefined = item.parent_id, hops = 0; id && hops < 50; hops++) {
       const parent: Item | undefined = snapshot.items[id];
       if (!parent || !isOpen(parent)) { id = parent?.parent_id; continue; }
-      return dayOf(parent) !== dayOf(item);
+      return dayOf(parent) !== dayOf(item) || columnOf(parent) !== columnOf(item) || !sharesGroup(item, parent, group);
+    }
+    return true;
+  });
+}
+
+/**
+ * The top-level tasks of a page grouped by an attribute, plus every subtask
+ * that attribute puts somewhere its parent is not (#405). It is found in its
+ * own group and stays under its parent as well, where "Show subtasks" lists it.
+ */
+export function groupRoots(items: Item[], group: GroupKey, subtasks = true): Item[] {
+  if (!subtasks) return rootItems(items);
+  const byId = new Map(items.map((item) => [item.id, item]));
+  return items.filter((item) => {
+    const parent = item.parent_id ? byId.get(item.parent_id) : undefined;
+    return !parent || !sharesGroup(item, parent, group);
+  });
+}
+
+/** Whether `item` is drawn in every group its parent is, so nesting it there loses nothing. */
+function sharesGroup(item: Item, parent: Item, group: GroupKey): boolean {
+  switch (group) {
+    case 'priority': return item.priority === parent.priority;
+    case 'project': return item.project_id === parent.project_id;
+    /* A subtask not yet placed by Todoist is in its parent's section. */
+    case 'section': return (item.section_id ?? parent.section_id) === parent.section_id;
+    case 'assignee': return item.responsible_uid === parent.responsible_uid;
+    case 'estimate': return estimateOf(item) === estimateOf(parent);
+    case 'step': return stepOf(item) === stepOf(parent);
+    case 'label': {
+      const own = item.labels.filter((l) => !l.startsWith('est-'));
+      const theirs = new Set(parent.labels);
+      return own.length === 0 ? parent.labels.every((l) => l.startsWith('est-')) : own.every((l) => theirs.has(l));
+    }
+    case 'scheduled': return Boolean(item.due) === Boolean(parent.due);
+    case 'day': case 'week': case 'month': case 'year': {
+      const own = dueDate(item), theirs = dueDate(parent);
+      return (own ? bucketDateKey(own, group) : 'none') === (theirs ? bucketDateKey(theirs, group) : 'none');
+    }
+    default: return true;
+  }
+}
+
+/**
+ * The tasks of a tag page. Todoist lists every open task carrying the tag, a
+ * subtask included, so one whose parent does not carry it is a root here
+ * (#402). One whose parent does carry it stays nested under it, listed once.
+ */
+export function labelRoots(items: Item[], label: string, snapshot: Snapshot, group: GroupKey = 'none', subtasks = true): Item[] {
+  const visible = new Set(items.map((item) => item.id));
+  return items.filter((item) => {
+    if (!hasLabel(item, label)) return false;
+    for (let id: string | null | undefined = item.parent_id, hops = 0; id && hops < 50; hops++) {
+      const parent: Item | undefined = snapshot.items[id];
+      if (!parent || !isOpen(parent) || !visible.has(parent.id)) { id = parent?.parent_id; continue; }
+      return subtasks && (!hasLabel(parent, label) || !sharesGroup(item, parent, group));
     }
     return true;
   });
@@ -86,6 +165,7 @@ export function applyFilters(
   childrenOf: (id: string) => Item[],
 ): Item[] {
   return items.filter((item) => {
+    if (!matchesAssignee(item, filters.assignees, snapshot)) return false;
     if (filters.projects.length > 0 && !filters.projects.includes(item.project_id)) return false;
 
     if (filters.workspaces.length > 0) {
@@ -117,6 +197,7 @@ export function applyFilters(
 
 export function countActiveFilters(filters: ViewFilters): number {
   let count = 0;
+  if (filters.assignees != null) count += 1;
   if (filters.projects.length) count += 1;
   if (filters.workspaces.length) count += 1;
   if (filters.labels.length) count += 1;
@@ -155,7 +236,7 @@ const projectRankOf = (ranks: Map<string, number> | undefined, item: Item): numb
  * after their parent. The Inbox leads, as it does in Todoist. An archived
  * project is not in the sidebar, so it has no rank and sorts after the rest.
  */
-export function projectRanks(snapshot: Snapshot): Map<string, number> {
+export function projectRanks(snapshot: Snapshot, workspaceOrder: string[] = []): Map<string, number> {
   const ranks = new Map<string, number>();
   for (const project of Object.values(snapshot.projects)) {
     if (project.inbox_project) ranks.set(project.id, -1);
@@ -164,7 +245,7 @@ export function projectRanks(snapshot: Snapshot): Map<string, number> {
     ranks.set(node.project.id, ranks.size);
     node.children.forEach(visit);
   };
-  for (const group of projectTree(snapshot)) group.roots.forEach(visit);
+  for (const group of projectTree(snapshot, workspaceOrder)) group.roots.forEach(visit);
   return ranks;
 }
 
@@ -209,6 +290,9 @@ export function sortItems(
      that read like Todoist's Today ask for it: elsewhere (Gathering dust, a
      tag) the order of arrival is the meaningful tiebreak. */
   byProject = false,
+  /* The sidebar's order of spaces, so a tie is settled the way the sidebar
+     reads (#407); without it "My projects" always comes first. */
+  workspaceOrder: string[] = [],
 ): Item[] {
   const copy = [...items];
   const estimate = (i: Item) => effectiveEstimate(i, childrenOf).minutes;
@@ -217,8 +301,8 @@ export function sortItems(
   // once per comparison.
   /* Same for the project ranks: only the two sorts that read like Todoist's
      Today use them, and only on a list drawn from several projects. */
-  const ranks = byProject && snapshot && order === 'day' && (sort === 'priority' || sort === 'due')
-    ? projectRanks(snapshot)
+  const ranks = byProject && snapshot && order === 'day' && (sort === 'priority' || sort === 'due' || sort === 'smart')
+    ? projectRanks(snapshot, workspaceOrder)
     : undefined;
   const labelPositions = snapshot ? labelOrderByName(snapshot) : new Map<string, number>();
   const labelRank = (item: Item): [bucket: number, position: number, unknown: string] => {
@@ -233,11 +317,24 @@ export function sortItems(
 
   const compare = (a: Item, b: Item): number => {
     switch (sort) {
+      case 'smart':
+        /* Todoist's own order for Today and Upcoming: date and time, or the
+           deadline when there is no date; then priority, deadline, manual
+           order and finally the day the task was added. */
+        return compareDue(a, b) || b.priority - a.priority
+          || (a.deadline?.date ?? '9999').localeCompare(b.deadline?.date ?? '9999')
+          || manualCompare(a, b, order, ranks) || (a.added_at ?? '').localeCompare(b.added_at ?? '');
       case 'priority':
         // Todoist stores 4 as the most urgent, so the higher number comes first.
         // Same priority, then the sooner date: two P1s read in the order
         // they are due, not in whatever order they happen to sit in.
         return b.priority - a.priority || compareDue(a, b) || manualCompare(a, b, order, ranks);
+      case 'deadline':
+        return (a.deadline?.date ?? '9999').localeCompare(b.deadline?.date ?? '9999') || manualCompare(a, b, order);
+      case 'project':
+        return (snapshot?.projects[a.project_id]?.name ?? '').localeCompare(snapshot?.projects[b.project_id]?.name ?? '') || manualCompare(a, b, order);
+      case 'description':
+        return (a.description ?? '').localeCompare(b.description ?? '') || manualCompare(a, b, order);
       case 'due':
         return compareDue(a, b) || manualCompare(a, b, order, ranks);
       case 'added-asc':
@@ -246,8 +343,15 @@ export function sortItems(
         return (a.added_at ?? '').localeCompare(b.added_at ?? '') * direction
           || manualCompare(a, b, order);
       }
+      case 'assignee': {
+        if (!a.responsible_uid && b.responsible_uid) return 1;
+        if (a.responsible_uid && !b.responsible_uid) return -1;
+        return (snapshot ? assigneeName(snapshot, a.responsible_uid).localeCompare(assigneeName(snapshot, b.responsible_uid)) : 0)
+          || (a.responsible_uid ?? '').localeCompare(b.responsible_uid ?? '')
+          || manualCompare(a, b, order);
+      }
       case 'alphabetical':
-        return a.content.localeCompare(b.content);
+        return displayTaskContent(a).localeCompare(displayTaskContent(b));
       case 'estimate-asc':
       case 'estimate-desc': {
         const direction = sort === 'estimate-asc' ? 1 : -1;
@@ -317,20 +421,26 @@ export function groupItems(
   group: GroupKey,
   snapshot: Snapshot,
   labels: {
+    step?: (step: Step) => string;
     none: string;
+    overdue?: string;
     noProject: string;
     noSection: string;
     noEstimate: string;
     noLabel: string;
+    unassigned?: string;
+    unavailable?: string;
     priority: (p: number) => string;
     day: (d: Date | null) => string;
     /** A week's title, from its Monday; a month's, from its first day. */
     week?: (monday: Date) => string;
     month?: (first: Date) => string;
+    year?: (first: Date) => string;
     scheduled: string;
     available: string;
   },
 ): Group[] {
+  if (group === 'step') return STEPS.map((step) => ({ key: step, title: labels.step?.(step) ?? step, items: items.filter((item) => stepOf(item) === step) }));
   if (group === 'none') return [{ key: 'all', title: '', items }];
 
   const labelOrder = group === 'label' ? labelOrderByName(snapshot) : null;
@@ -343,6 +453,10 @@ export function groupItems(
 
   for (const item of items) {
     switch (group) {
+      case 'assignee': {
+        push(item.responsible_uid ?? 'none', item.responsible_uid ? assigneeName(snapshot, item.responsible_uid, labels.unavailable) : (labels.unassigned ?? labels.none), item);
+        break;
+      }
       case 'project': {
         const project: Project | undefined = snapshot.projects[item.project_id];
         push(item.project_id, project?.name ?? labels.noProject, item);
@@ -380,15 +494,22 @@ export function groupItems(
       }
       case 'day':
       case 'week':
-      case 'month': {
+      case 'month':
+      case 'year': {
         /* A week runs Monday to Sunday and is named for itself, not for
            whichever of its days came first; so is a month (#98). */
-        const d = dueDate(item);
+        const d = dueDate(item) ?? (labels.overdue ? deadlineDate(item) : null);
+        if (group === 'day' && labels.overdue && d && differenceInCalendarDays(d, new Date()) < 0) {
+          push('overdue', labels.overdue, item);
+          break;
+        }
         const key = d ? bucketDateKey(d, group) : 'none';
-        const start = d && (group === 'week' ? startOfWeek(d, { weekStartsOn: 1 }) : startOfMonth(d));
+        const start = d && (group === 'day' ? d : group === 'week' ? startOfWeek(d, { weekStartsOn: 1 }) : group === 'month' ? startOfMonth(d) : startOfYear(d));
         const title = !start ? labels.day(null)
           : group === 'week' ? (labels.week ?? labels.day)(start)
-          : (labels.month ?? labels.day)(start);
+          : group === 'month' ? (labels.month ?? labels.day)(start)
+          : group === 'year' ? (labels.year ?? labels.day)(start)
+          : labels.day(start);
         push(key, title, item);
         break;
       }
@@ -402,6 +523,9 @@ export function groupItems(
      inside each group. Taken from the order the tasks arrived in, the groups
      followed the sort — sorted by priority, the project holding a P1 jumped
      to the top of a list grouped by project. */
+  if (group === 'assignee') {
+    result.sort((a, b) => a.key === 'none' ? (b.key === 'none' ? 0 : 1) : b.key === 'none' ? -1 : a.title.localeCompare(b.title) || a.key.localeCompare(b.key));
+  }
   if (group === 'project' || group === 'section' || group === 'workspace') {
     const rank = placeRanks(snapshot);
     const place = group === 'project' ? rank.project : group === 'section' ? rank.section : rank.workspace;
@@ -410,8 +534,10 @@ export function groupItems(
     result.sort((a, b) => a.key.localeCompare(b.key));
   }
   // Date groups read chronologically; tag groups follow the order maintained in Todoist.
-  if (group === 'day' || group === 'week' || group === 'month') {
-    result.sort((a, b) => (a.key === 'none' ? 1 : b.key === 'none' ? -1 : a.key.localeCompare(b.key)));
+  if (group === 'day' || group === 'week' || group === 'month' || group === 'year') {
+    /* Overdue first, then the tasks with no date, then the dated ones in order. */
+    const rank = (key: string) => key === 'overdue' ? 0 : key === 'none' ? 1 : 2;
+    result.sort((a, b) => rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
   } else if (group === 'label') {
     result.sort((a, b) => {
       if (a.key === 'none') return 1;
@@ -430,8 +556,9 @@ export function groupItems(
   return result;
 }
 
-function bucketDateKey(date: Date, group: 'day' | 'week' | 'month'): string {
+function bucketDateKey(date: Date, group: 'day' | 'week' | 'month' | 'year'): string {
   const y = date.getFullYear();
+  if (group === 'year') return String(y);
   const m = String(date.getMonth() + 1).padStart(2, '0');
   if (group === 'month') return `${y}-${m}`;
   if (group === 'week') {
@@ -499,6 +626,8 @@ export function placeRanks(snapshot: Snapshot): {
 export interface ProjectNode {
   project: Project;
   children: ProjectNode[];
+  /** Native team folder: never a task destination or a project mutation target. */
+  nativeFolder?: boolean;
 }
 
 export interface WorkspaceGroup {
@@ -522,6 +651,15 @@ export function projectTree(snapshot: Snapshot, order: string[] = []): Workspace
     visible.map((project) => [project.id, { project, children: [] }]),
   );
 
+  for (const folder of Object.values(snapshot.folders ?? {})) {
+    if (folder.is_deleted) continue;
+    nodes.set(folder.id, { nativeFolder: true, children: [], project: {
+      id: folder.id, name: folder.name, workspace_id: folder.workspace_id,
+      color: 'grey', child_order: folder.child_order ?? folder.default_order ?? 0,
+      parent_id: null, is_archived: false, is_deleted: false, is_favorite: false, is_folder: true,
+    } });
+  }
+
   /* Every space keeps its heading even with nothing in it yet, so its first
      project can be added from there (#13). */
   const groups = new Map<string, ProjectNode[]>([['personal', []]]);
@@ -530,9 +668,11 @@ export function projectTree(snapshot: Snapshot, order: string[] = []): Workspace
     if (!gone.is_deleted && !gone.is_archived) groups.set(workspace.id, []);
   }
 
-  for (const project of visible) {
-    const node = nodes.get(project.id)!;
-    const parent = project.parent_id ? nodes.get(project.parent_id) : undefined;
+  for (const node of nodes.values()) {
+    const project = node.project;
+    const parentId = project.folder_id ?? project.parent_id;
+    const candidate = parentId ? nodes.get(parentId) : undefined;
+    const parent = candidate && (candidate.project.workspace_id ?? null) === (project.workspace_id ?? null) ? candidate : undefined;
     if (parent) {
       parent.children.push(node);
       continue;
@@ -569,6 +709,7 @@ export function projectTree(snapshot: Snapshot, order: string[] = []): Workspace
 export function projectCounts(items: Item[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const item of items) {
+    if (isUncompletable(item)) continue;
     counts.set(item.project_id, (counts.get(item.project_id) ?? 0) + 1);
   }
   return counts;
@@ -590,7 +731,7 @@ export function siblingOrder(snapshot: Snapshot, projectId: string): string[] {
       !other.is_archived &&
       !other.is_deleted &&
       !other.inbox_project &&
-      (other.parent_id ?? null) === (project.parent_id ?? null) &&
+      (other.folder_id ?? other.parent_id ?? null) === (project.folder_id ?? project.parent_id ?? null) &&
       (other.workspace_id ?? null) === (project.workspace_id ?? null))
     .sort(byChildOrder)
     .map((other) => other.id);

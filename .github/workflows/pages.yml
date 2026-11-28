@@ -39,6 +39,11 @@ jobs:
         # Target the deployment's branding, task workflows and mobile layout.
         # The full upstream suite retains its separately documented existing failure.
         run: npx playwright test e2e/tech-shed.spec.ts e2e/tasks.spec.ts e2e/v2-responsive.spec.ts --workers=2 --trace=off
+      # Browser fixtures build with a legacy demo flag. Publish a fresh normal build.
+      - name: Build release artifact
+        env:
+          PUBLIC_URL: ${{ steps.pages.outputs.base_url }}/
+        run: npm run build && npm run check:bundle
       - name: Check deployable files and OAuth address
         env:
           PUBLIC_URL: ${{ steps.pages.outputs.base_url }}/

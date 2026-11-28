@@ -65,3 +65,48 @@ describe('applySync filters', () => {
     expect(Object.keys(gone.filters ?? {})).toEqual(['f1']);
   });
 });
+
+describe('collaborator sync variants and deletion', () => {
+  it('reads both spellings of the membership field defensively', () => {
+    const next = applySync(emptySnapshot(), { sync_token: 't', full_sync: true,
+      collaborators_states: [{ project_id: 'p', user_id: 'a', state: 'active' }] });
+    expect(next.collaboratorStates?.[0].user_id).toBe('a');
+  });
+  it('removes a collaborator mapping marked deleted instead of keeping an active tombstone', () => {
+    const base = { ...emptySnapshot(), collaboratorStates: [{ project_id: 'p', user_id: 'a', state: 'active' }] };
+    const next = applySync(base, { sync_token: 't', full_sync: false,
+      collaborator_states: [{ project_id: 'p', user_id: 'a', state: 'active', is_deleted: true }] });
+    expect(next.collaboratorStates).toEqual([]);
+  });
+});
+
+describe('workspace completion totals', () => {
+  it('keeps project counts across incremental sync and accepts zero without mixing section counts', () => {
+    const initial = applySync(emptySnapshot(), { full_sync: true, sync_token: 'first', completed_info: [
+      { project_id: 'p', completed_items: 12 }, { project_id: 'p', section_id: 'section', completed_items: 4 },
+    ] });
+    expect(initial.completedProjectCounts).toEqual({ p: 12 });
+    const unchanged = applySync(initial, { full_sync: false, sync_token: 'second' });
+    expect(unchanged.completedProjectCounts).toEqual({ p: 12 });
+    const zero = applySync(unchanged, { full_sync: false, sync_token: 'third', completed_info: [{ project_id: 'p', completed_items: 0 }] });
+    expect(zero.completedProjectCounts).toEqual({ p: 0 });
+    expect(applySync(zero, { full_sync: true, sync_token: 'fourth', completed_info: [] }).completedProjectCounts).toEqual({});
+  });
+});
+
+describe('incremental sync preserves unchanged data', () => {
+  it('keeps collection identities while advancing the cursor, and still applies real changes', () => {
+    const task = item({ id: 'a', content: 'Before' });
+    const initial = applySync(emptySnapshot(), { full_sync: true, sync_token: 'one', items: [task] });
+    const unchanged = applySync(initial, { full_sync: false, sync_token: 'two', items: [{ ...task }], folders: [], refreshedFolderWorkspaces: [] });
+    expect(unchanged.syncToken).toBe('two');
+    expect(unchanged.items).toBe(initial.items);
+    expect(unchanged.folders).toBe(initial.folders);
+    expect(unchanged.completedProjectCounts).toBe(initial.completedProjectCounts);
+    const changed = applySync(unchanged, { full_sync: false, sync_token: 'three', items: [{ ...task, content: 'After' }] });
+    expect(changed.items).not.toBe(unchanged.items);
+    expect(changed.items.a.content).toBe('After');
+    const deleted = applySync(changed, { full_sync: false, sync_token: 'four', items: [{ ...task, is_deleted: true }] });
+    expect(deleted.items.a).toBeUndefined();
+  });
+});

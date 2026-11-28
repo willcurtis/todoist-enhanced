@@ -11,7 +11,6 @@ import { patchItem } from './helpers';
 export async function verifyEstimateWrites(
   get: () => AppState, set: (patch: Partial<AppState>) => void,
   commands: Command[], result: CommandResult, optimistic: Snapshot,
-  isCurrent: () => boolean = () => true,
 ): Promise<{ pending: Command[]; handled: Set<string> }> {
   const pending: Command[] = [];
   const handled = new Set<string>();
@@ -32,14 +31,13 @@ export async function verifyEstimateWrites(
   // Bound concurrency avoids 179 serial round trips without flooding Todoist.
   let cursor = 0;
   await Promise.all(Array.from({ length: Math.min(4, unread.length) }, async () => {
-    while (isCurrent() && cursor < unread.length) {
+    while (cursor < unread.length) {
       const cmd = unread[cursor++];
       const id = realId(cmd);
       try { const task = await fetchTask(id); if (task) returned.set(id, task); }
       catch { unreachable.add(id); }
     }
   }));
-  if (!isCurrent()) return { pending, handled };
   for (const cmd of commands) {
     if (cmd.estimateMinutes === undefined || !result.delivered.includes(cmd.uuid)) continue;
     const localId = cmd.temp_id ?? String(cmd.args.id);
@@ -83,8 +81,9 @@ export async function verifyEstimateWrites(
       const items = { ...snapshot.items };
       for (const patch of patches) items[patch.id] = { ...patch.item, ...patch.fields, id: patch.id };
       return { ...snapshot, items };
-    }));
-    if (notify && isCurrent()) get().toast(translate(get().prefs.locale, commands.some((cmd) => handled.has(cmd.uuid) && cmd.estimateMinutes === null) ? 'estimates.clearFailed' : 'estimates.fallback'), undefined, { tone: 'error' });
+      /* Always called from inside a write's or a flush's turn with Todoist. */
+    }, { inTurn: true }));
+    if (notify) get().toast(translate(get().prefs.locale, commands.some((cmd) => handled.has(cmd.uuid) && cmd.estimateMinutes === null) ? 'estimates.clearFailed' : 'estimates.fallback'), undefined, { tone: 'error' });
   }
   return { pending, handled };
 }

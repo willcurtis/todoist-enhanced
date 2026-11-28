@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { matchesAssignee } from '@/domain/assignees';
+import { PERSONAL_WORKSPACE } from '@/store/selectors';
+import { viewPrefs } from '@/store/prefs';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { fetchCompleted } from '@/api/completed';
 import { useStore } from '@/store/store';
 import { buildDemoCompleted } from '@/demo/demoData';
 import { previousRange, type Range } from '@/domain/periods';
+import { matchesDashboardHistory } from '@/domain/dashboardFilters';
 import type { CompletedItem } from '@/domain/types';
 
 const NONE: CompletedItem[] = [];
@@ -30,7 +34,9 @@ interface Loaded {
  * the new one's name, and an answer that arrives after the person has moved on
  * is dropped.
  */
-export function useCompleted(range: Range, enabled: boolean) {
+export function useCompleted(range: Range, enabled: boolean, viewKey?: string) {
+  const snapshot = useStore((state) => state.snapshot);
+  const prefs = useStore((state) => state.prefs);
   const connected = useStore((s) => s.connected);
   const demo = useStore((s) => s.demo);
   const locale = useStore((s) => s.prefs.locale);
@@ -70,7 +76,7 @@ export function useCompleted(range: Range, enabled: boolean) {
     }
 
     setFailed(null);
-    fetchCompleted(earlier.since, current.until, controller.signal)
+    fetchCompleted(earlier.since, current.until, controller.signal, {}, { recurring: true })
       .then((items) => { if (!controller.signal.aborted) split(items); })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
@@ -84,9 +90,29 @@ export function useCompleted(range: Range, enabled: boolean) {
   const ready = loaded?.key === key;
   const error = failed?.key === key ? failed.message : null;
 
+  const scoped = useMemo(() => {
+    let missingFilterData = 0;
+    const inScope = (items: CompletedItem[]) => !viewKey ? items : items.filter((entry) => {
+      const filters = viewPrefs(prefs, viewKey).filters;
+      const projectId = entry.project_id ?? snapshot.items[entry.task_id ?? entry.id]?.project_id;
+      const workspace = projectId ? snapshot.projects[projectId]?.workspace_id ?? PERSONAL_WORKSPACE : PERSONAL_WORKSPACE;
+      const common = (!filters.workspaces.length || filters.workspaces.includes(workspace)) &&
+        matchesAssignee({ responsible_uid: entry.responsible_uid === undefined
+          ? snapshot.items[entry.task_id ?? entry.id]?.responsible_uid ?? null : entry.responsible_uid }, filters.assignees, snapshot);
+      if (!common) return false;
+      if (viewKey !== 'dashboard') return true;
+      const match = matchesDashboardHistory(entry, filters);
+      if (match === 'unknown') missingFilterData++;
+      return match === 'match';
+    });
+    const data = ready ? inScope(loaded.data) : NONE;
+    const previous = ready ? inScope(loaded.previous) : NONE;
+    return { data, previous, missingFilterData };
+  }, [loaded, ready, snapshot, prefs, viewKey]);
   return {
-    data: ready ? loaded.data : NONE,
-    previous: ready ? loaded.previous : NONE,
+    data: scoped.data,
+    previous: scoped.previous,
+    missingFilterData: scoped.missingFilterData,
     loading: enabled && connected && !ready && error === null,
     error,
     retry,

@@ -1,3 +1,8 @@
+import { SurveyBanner } from '@/components/SurveyBanner';
+import { AssigneeBadge } from '@/components/AssigneeBadge';
+import { matchesAssignee } from '@/domain/assignees';
+import { viewPrefs } from '@/store/prefs';
+import { AssigneeFilter } from '@/components/AssigneeFilter';
 import { HireNote } from '@/components/HireNote';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/Icon';
@@ -8,17 +13,20 @@ import { useT } from '@/hooks/useT';
 import { useData } from '@/hooks/useData';
 import { useCompleted } from '@/hooks/useCompleted';
 import { useStore } from '@/store/store';
+import { completionTick } from '@/store/tick';
 import { navigate } from '@/hooks/useRoute';
 import { rootItems } from '@/store/selectors';
 import { markerStyle } from '@/domain/colors';
+import { nextOccurrence, nextOccurrenceLabel } from '@/domain/nextOccurrence';
 import { formatDuration, effectiveEstimate } from '@/domain/estimates';
 import { dueDate, formatRelativeDay } from '@/domain/dates';
-import { summariseInsights } from '@/domain/insights';
+import { isCountableCompletion, summariseInsights } from '@/domain/insights';
 import { summariseLoad, weeklyCapacity } from '@/domain/load';
 import {
   Bars, ChartCard, Donut, SplitBar, seriesColor,
   type BarDatum, type SliceDatum,
 } from '@/components/charts';
+import { intlDate } from '@/lib/intl';
 import { formatRange, rangeFor } from '@/domain/periods';
 import { addDays, format, startOfDay, subDays } from 'date-fns';
 import { displayTaskContent, isUncompletable, toDisplayPriority, type CompletedItem, type Item, type Project } from '@/domain/types';
@@ -79,8 +87,14 @@ interface ReviewViewProps {
  */
 export function ReviewView({ onOpen }: ReviewViewProps) {
   const { t, locale } = useT();
-  const { snapshot, items, childrenOf } = useData();
+  const { snapshot, items, childrenOf } = useData('review');
   const prefs = useStore((s) => s.prefs);
+  const reviewFilters = viewPrefs(prefs, 'review').filters;
+  useEffect(() => {
+    if (reviewFilters.workspaces.length) useStore.getState().setViewPrefs('review', {
+      filters: { ...reviewFilters, workspaces: [] },
+    });
+  }, [reviewFilters]);
   const sendTo = useStore((s) => s.sendTo);
   const toggleTask = useStore((s) => s.toggleTask);
   const skipOccurrence = useStore((s) => s.skipOccurrence);
@@ -122,7 +136,7 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
   );
   /* `previous` is the week before, which is what turns a bar chart into a
      comparison: the same seven days, one week back, drawn as a dotted line. */
-  const { data: completed, previous, loading } = useCompleted(weekRange, cadence === 'weekly');
+  const { data: completed, previous, loading } = useCompleted(weekRange, cadence === 'weekly', 'review');
 
   const roots = useMemo(() => rootItems(items), [items]);
 
@@ -148,11 +162,12 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
       completed,
       inboxProjectId: snapshot.user?.inbox_project_id ?? null,
       now: new Date(),
+      weekStartsOn: (startDay % 7) as 0 | 1 | 2 | 3 | 4 | 5 | 6,
       quietAfterDays: prefs.quietAfterDays,
       weeklyCapacityMinutes: capacity,
       childrenOf,
     }),
-    [cadence, roots, snapshot.projects, snapshot.user?.inbox_project_id, completed,
+    [cadence, roots, snapshot.projects, snapshot.user?.inbox_project_id, completed, startDay,
       prefs.quietAfterDays, capacity, childrenOf],
   );
 
@@ -214,7 +229,8 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
        act in slower motion. Where it was is where it stays. */
     return shown.current.ids
       .map((id) => snapshot.items[id])
-      .filter((item): item is Item => !!item && !item.is_deleted && !item.checked);
+      .filter((item): item is Item => !!item && !item.is_deleted && !item.checked
+        && matchesAssignee(item, viewPrefs(prefs, 'review').filters.assignees, snapshot));
   };
 
   /**
@@ -270,6 +286,8 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
           </div>
         )}
 
+        <div className="review-controls">
+        <AssigneeFilter viewKey="review" variant="toolbar" />
         <div className="segmented small reviewcadence" role="group" aria-label={t('review.title')}>
           {(['daily', 'weekly'] as const).map((value) => (
             <button
@@ -281,9 +299,11 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
             </button>
           ))}
         </div>
+        </div>
 
       </div>
       <HireNote />
+      <SurveyBanner />
 
       {/* Where you are, and how much is left. A review with no visible end is
           the thing people stop doing. */}
@@ -377,8 +397,9 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
 
   /** The number on a step's pip: how many things it is still asking about. */
   function countOf(s: ReviewStep): number {
-    if (s.id === 'load') return s.items.length;
-    return s.items.length + s.projects.length + s.completed.length;
+    const tasks = s.items.filter((item) => !isUncompletable(item)).length;
+    if (s.id === 'load') return tasks;
+    return tasks + s.projects.length + s.completed.filter((item) => isCountableCompletion(item, snapshot)).length;
   }
 
   function body() {
@@ -433,6 +454,7 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
     const settling = settlingIds.has(item.id);
     const complete = () => {
       if (settling) return;
+      completionTick(item);
       setSettlingIds((prev) => new Set(prev).add(item.id));
       window.setTimeout(() => {
         forget(item.id);
@@ -480,7 +502,7 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
         )}
 
         <button className="reviewname" onClick={() => onOpen(item.id)}>
-          <span className="ttitle">{plainTitle(displayTaskContent(item))}</span>
+          <span className="review-title-line"><span className="ttitle">{plainTitle(displayTaskContent(item))}</span><AssigneeBadge id={item.responsible_uid} /></span>
           <span className="meta">
             {due && (
               <span className={s.id === 'overdue' ? 'late' : undefined}>
@@ -520,6 +542,7 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
                 }}
               >
                 {t('review.nextOccurrence')}
+                {nextOccurrence(item) && <small> · {nextOccurrenceLabel(nextOccurrence(item)!, locale)}</small>}
               </button>
             )}
             {s.actions.map((action) => (
@@ -693,7 +716,7 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
     const live = snapshot.items[taskId];
     const body = (
       <>
-        <span className="ttitle">{plainTitle(done.content)}</span>
+        <span className="review-title-line"><span className="ttitle">{plainTitle(done.content)}</span><AssigneeBadge id={done.responsible_uid ?? live?.responsible_uid ?? null} /></span>
         <span className="meta">
           <span>{formatRelativeDay(new Date(done.completed_at), locale)}</span>
           {project && !project.inbox_project && (
@@ -759,7 +782,7 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
     const byDay: BarDatum[] = useMemo(() => {
       const counts = new Map(summary.byDay.map((d) => [d.date, d.count]));
       const before = new Map<string, number>();
-      for (const done of previous) {
+      for (const done of previous.filter((item) => isCountableCompletion(item, snapshot))) {
         const key = format(new Date(done.completed_at), 'yyyy-MM-dd');
         before.set(key, (before.get(key) ?? 0) + 1);
       }
@@ -770,7 +793,7 @@ export function ReviewView({ onOpen }: ReviewViewProps) {
         const lastWeek = format(subDays(day, 7), 'yyyy-MM-dd');
         return {
           key,
-          label: new Intl.DateTimeFormat(locale, { weekday: 'narrow' }).format(day),
+          label: intlDate(locale, { weekday: 'narrow' }).format(day),
           value: counts.get(key) ?? 0,
           current: key === todayKey,
           reference: before.get(lastWeek) ?? 0,
@@ -981,7 +1004,7 @@ function Estimates({
                 <Icon name="check" />
               </span>
               <button className="reviewname" tabIndex={-1} onClick={() => onOpen(item.id)}>
-                <span className="ttitle">{plainTitle(item.content)}</span>
+                <span className="review-title-line"><span className="ttitle">{plainTitle(item.content)}</span><AssigneeBadge id={item.responsible_uid} /></span>
                 {project && !project.inbox_project && (
                   <span className="meta">
                     <span className="proj" style={markerStyle(project.color, false)}>

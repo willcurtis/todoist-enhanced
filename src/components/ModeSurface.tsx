@@ -1,3 +1,7 @@
+import { useDataSnapshot } from '@/hooks/useDataSnapshot';
+import { useBoardSelection } from '@/hooks/useBoardSelection';
+import { type Step } from '@/domain/steps';
+import { TableSurface } from './TableSurface';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useDndMonitor } from '@dnd-kit/core';
 import { SectionName, TaskGroup } from './TaskGroup';
@@ -15,6 +19,7 @@ import { Droppable } from './dnd/Droppable';
 import { RowListContext } from './dnd/RowList';
 import type { DropTarget, RowOrder } from '@/domain/dnd';
 import type { TranslationKey } from '@/i18n';
+import { intlDate } from '@/lib/intl';
 
 interface ModeSurfaceProps {
   items: Item[];
@@ -40,6 +45,8 @@ interface ModeSurfaceProps {
     id: string;
     title: string;
     items: Item[];
+    /** A filter query can have a different set of matching children in each column. */
+    childrenOf?: (id: string) => Item[];
     dropTarget?: DropTarget;
     /** Adds a task straight into this column, from the end of it. */
     onAddTask?: () => void;
@@ -65,6 +72,10 @@ interface ModeSurfaceProps {
   lead?: ReactNode;
   /** A row that sits first in the first group of a list, before its tasks (the note for Todoist's people). */
   firstGroupLead?: ReactNode;
+  /** Show a shortcut back to the current day on the Upcoming board. */
+  todayColumnId?: string;
+  /** Fixed groups shown before the date groups on Upcoming. */
+  leadingGroups?: Array<{ id: string; title: string; items: Item[]; action?: ReactNode; accent?: 'late' }>;
 }
 
 /**
@@ -76,23 +87,28 @@ interface ModeSurfaceProps {
  */
 export function ModeSurface(props: ModeSurfaceProps) {
   const { mode } = props;
+  if (mode === 'table') return <GroupedTable {...props} />;
   if (mode === 'board') return <BoardSurface {...props} />;
   return <ListSurface {...props} />;
 }
 
 function useGrouped(props: ModeSurfaceProps) {
   const { t, locale } = useT();
-  const snapshot = useStore((s) => s.snapshot);
-  const { items, group, sort, childrenOf, order } = props;
+  const snapshot = useDataSnapshot();
+  const { items, group, sort, childrenOf, order, viewKey } = props;
 
   return useMemo(() => {
     const sorted = sortItems(items, sort, childrenOf, order, snapshot);
-    return groupItems(sorted, group, snapshot, {
+    const grouped = groupItems(sorted, group, snapshot, {
+      step: (step) => t(`step.${step}`),
       none: t('common.none'),
+      overdue: viewKey?.startsWith('filter:') ? t('filters.overdueGroup') : undefined,
       noProject: t('nav.inbox'),
       noSection: t('group.noSection'),
       noEstimate: t('metrics.noEstimates'),
       noLabel: t('common.none'),
+      unassigned: t('detail.unassigned'),
+      unavailable: t('assignee.unavailable'),
       priority: (p) => t(`common.p${p}` as TranslationKey),
       day: (d) => (d ? formatRelativeDay(d, locale) : t('common.none')),
       week: (monday) => {
@@ -100,24 +116,45 @@ function useGrouped(props: ModeSurfaceProps) {
         if (weeks === 0) return t('group.thisWeek');
         if (weeks === 1) return t('date.nextWeek');
         return t('group.weekOf', {
-          date: new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'short' }).format(monday),
+          date: intlDate(locale, { day: 'numeric', month: 'short' }).format(monday),
         });
       },
       month: (first) => {
-        const name = new Intl.DateTimeFormat(locale, { month: 'long', year: 'numeric' }).format(first);
+        const name = intlDate(locale, { month: 'long', year: 'numeric' }).format(first);
         return name.charAt(0).toUpperCase() + name.slice(1);
       },
+      year: (first) => String(first.getFullYear()),
       scheduled: t('section.scheduled'),
       available: t('section.available'),
     });
-  }, [items, group, sort, childrenOf, order, snapshot, t, locale]);
+    return [...(props.leadingGroups ?? []).map((g) => ({ key: g.id, title: g.title, items: g.items })), ...grouped];
+  }, [items, group, sort, childrenOf, order, viewKey, snapshot, t, locale, props.leadingGroups]);
+}
+
+function GroupedTable(props: ModeSurfaceProps) {
+  const groups = useGrouped(props);
+  /* A page that has buckets of its own (My week's late, quick, today and
+     anytime) draws them in a table as it does in a board, when nothing else
+     was asked for. */
+  if (props.boardColumns && props.group === 'none') {
+    return <TableSurface viewKey={props.viewKey ?? 'table'} childrenOf={props.childrenOf} onOpen={props.onOpen}
+      groups={props.boardColumns.map((column) => ({ title: column.title, items: column.items,
+        childrenOf: props.childrenOf, onOpen: props.onOpen, onAddTask: column.onAddTask ?? props.addToGroup?.(column.id),
+        actions: column.action, reorderable: props.order }))} />;
+  }
+  return <TableSurface viewKey={props.viewKey ?? 'table'} childrenOf={props.childrenOf} onOpen={props.onOpen}
+    groups={groups.length ? groups.map((group) => ({ title: group.title || undefined, items: group.items,
+      childrenOf: props.childrenOf, onOpen: props.onOpen, onAddTask: props.addToGroup?.(group.key),
+      actions: props.leadingGroups?.find((g) => g.id === group.key)?.action,
+      reorderable: props.order })) : [{ items: [], childrenOf: props.childrenOf, onOpen: props.onOpen,
+        onAddTask: props.addToGroup?.('none') }]} />;
 }
 
 function ListSurface(props: ModeSurfaceProps) {
   const { t } = useT();
   const groups = useGrouped(props);
 
-  if (props.items.length === 0 && !props.lead && !props.firstGroupLead) {
+  if (props.group !== 'step' && props.items.length === 0 && !props.leadingGroups?.some((g) => g.items.length) && !props.lead && !props.firstGroupLead) {
     return <p className="empty">{t('task.noTasks')}</p>;
   }
 
@@ -127,9 +164,16 @@ function ListSurface(props: ModeSurfaceProps) {
       {groups.length === 0 && props.firstGroupLead}
       {groups.map((group, index) => (
         <TaskGroup
+          reorderable={props.group === 'step' ? props.order ?? 'project' : undefined}
+          viewKey={props.viewKey}
+          keepWhenEmpty={props.group === 'step'}
+          dropTarget={props.group === 'step' ? { kind: 'step', step: group.key as Step } : undefined}
+          showSection={props.group === 'step'}
           key={group.key}
           lead={index === 0 ? props.firstGroupLead : undefined}
           title={group.title || undefined}
+          actions={props.leadingGroups?.find((g) => g.id === group.key)?.action}
+          accent={props.leadingGroups?.find((g) => g.id === group.key)?.accent}
           items={group.items}
           childrenOf={props.childrenOf}
           onOpen={props.onOpen}
@@ -141,11 +185,22 @@ function ListSurface(props: ModeSurfaceProps) {
   );
 }
 
-/** A board column is never narrower than 320px (v2): wide enough to read a title. */
-const COLUMN_MIN = 320;
+/**
+ * The cards of one column. It scrolls on its own when the column is taller than
+ * the board. The heading and "Add task" keep the column's grey, and the cards
+ * are cut at the edge of a tray with small rounded corners (#300).
+ */
+function ColumnBody({ children }: { children: ReactNode }) {
+  return <div className="colbody"><div className="colcards">{children}</div></div>;
+}
+
+/** A board column is never narrower than 272px, Todoist's own width, so a wide screen shows as many columns as Todoist does (#279). */
+const COLUMN_MIN = 272;
 /** Nor wider than this, past which a column stops reading as a column. They
  *  stretch between the two so that a whole number of them fills the page (#99). */
-const COLUMN_MAX = 480;
+const COLUMN_MAX = 340;
+/** How much of the next column a phone's board shows beside the one in front. */
+const PHONE_PEEK = 28;
 /** How close to the board's edge a held card has to be to turn the page. */
 const EDGE_ZONE = 48;
 /** How long it is held there before the first turn, and between the next ones. */
@@ -158,14 +213,24 @@ const columnGap = (board: HTMLElement): number =>
 function BoardSurface(props: ModeSurfaceProps) {
   const { t, locale } = useT();
   const groups = useGrouped(props);
+  const draggingId = useStore((s) => s.draggingTaskId);
+  const selected = useStore((s) => s.selection);
+  const movingIds = draggingId ? (selected.includes(draggingId) ? selected : [draggingId]) : [];
   // Columns derived from a grouping are not drop destinations: dropping onto
   // "priority" or "tag" has no single unambiguous meaning.
   const columns: NonNullable<ModeSurfaceProps['boardColumns']> =
     props.boardColumns ??
-    groups.map((g) => ({ id: g.key, title: g.title || t('common.all'), items: g.items }));
+    groups.map((g) => ({ id: g.key, title: g.title || t('common.all'), items: g.items,
+      action: props.leadingGroups?.find((entry) => entry.id === g.key)?.action,
+      accent: props.leadingGroups?.find((entry) => entry.id === g.key)?.accent,
+      dropTarget: props.group === 'step' ? { kind: 'step' as const, step: g.key as Step } : undefined }));
 
   const boardRef = useRef<HTMLDivElement>(null);
+  const selectionBox = useBoardSelection(boardRef);
+  const beforeAddScroll = useRef(0);
   const [reach, setReach] = useState({ left: false, right: false });
+  /** Which column is in front, for the dots under a phone's board (#295). */
+  const [at, setAt] = useState(0);
   /* How many columns make a page, and how wide each one is so that exactly
      that many fill the board: no column is ever half on screen (#99). */
   const [page, setPage] = useState<{ count: number; width: number } | null>(null);
@@ -184,15 +249,30 @@ function BoardSurface(props: ModeSurfaceProps) {
       const available = board.clientWidth;
       const fit = Math.max(1, Math.floor((available + gap) / (COLUMN_MIN + gap)));
       const count = Math.min(fit, slots);
-      const width = Math.min(COLUMN_MAX, (available - (count - 1) * gap) / count);
+      /* On a phone one column is the page, and the next one shows its edge so
+         that a swipe is the obvious thing to do (#295). */
+      const peek = count === 1 && slots > 1 && available <= 720 ? PHONE_PEEK : 0;
+      const width = Math.min(COLUMN_MAX, (available - (count - 1) * gap - peek) / count);
       setPage((was) => (was?.count === count && Math.abs(was.width - width) < 0.5 ? was : { count, width }));
+      setAt(Math.round(board.scrollLeft / Math.max(1, width + gap)));
       const max = board.scrollWidth - board.clientWidth;
       setReach({ left: board.scrollLeft > 1, right: board.scrollLeft < max - 1 });
+      /* A column is as tall as the room left under the page header, and scrolls
+         inside itself beyond that, its heading kept in view (#300). */
+      const screen = board.closest<HTMLElement>('.screen');
+      if (screen) {
+        const top = board.getBoundingClientRect().top - screen.getBoundingClientRect().top + screen.scrollTop;
+        /* On a phone the tab bar and the page dots stand over the bottom of the screen. */
+        const below = window.matchMedia('(max-width:720px)').matches ? 120 : 52;
+        board.style.setProperty('--board-h', `${Math.max(320, screen.clientHeight - top - below)}px`);
+      }
     };
     measure();
     board.addEventListener('scroll', measure, { passive: true });
     const observer = new ResizeObserver(measure);
     observer.observe(board);
+    const page = board.closest('.page');
+    if (page) observer.observe(page);
     return () => {
       board.removeEventListener('scroll', measure);
       observer.disconnect();
@@ -266,6 +346,14 @@ function BoardSurface(props: ModeSurfaceProps) {
             >
               <Icon name="arrow-left" size="sm" />
             </button>
+            {props.todayColumnId && (
+              <button className="btn quiet sm" onClick={() => {
+                const board = boardRef.current;
+                const index = columns.findIndex((column) => column.id === props.todayColumnId);
+                const column = board?.children.item(index) as HTMLElement | null;
+                if (board && column) board.scrollTo({ left: column.offsetLeft - board.offsetLeft, behavior: 'smooth' });
+              }}>{t('nav.today')}</button>
+            )}
             <button
               className="iconbtn"
               aria-label={t('board.next')}
@@ -284,9 +372,10 @@ function BoardSurface(props: ModeSurfaceProps) {
         style={page ? ({ '--colw': `${page.width}px` } as React.CSSProperties) : undefined}
       >
         {columns.map((column) => {
+          const columnChildrenOf = column.childrenOf ?? props.childrenOf;
           /* The column's own header line: time, what is still unestimated and,
              where the column is a day, how full it is. */
-          const load = summariseLoad(column.items, props.childrenOf, column.capacityMinutes ?? null);
+          const load = summariseLoad(column.items, columnChildrenOf, column.capacityMinutes ?? null);
           const parts = [
             load.estimatedMinutes > 0 ? formatDuration(load.estimatedMinutes, locale) : null,
             /* What has no estimate is not counted here: a column says its time
@@ -296,7 +385,7 @@ function BoardSurface(props: ModeSurfaceProps) {
           // An empty column has nothing to measure; "0 %" under it is noise.
           if (column.items.length === 0) parts.length = 0;
           const body = (isOver: boolean) => (
-            <section className={`col${column.accent ? ` accent-${column.accent}` : ''}${isOver ? ' dropping' : ''}`}>
+            <section className={`col${column.accent ? ` accent-${column.accent}` : ''}${isOver ? ` dropping${props.sort !== 'manual' ? ' sorted-drop' : ''}` : ''}`}>
             <div className="chead">
               <div className="chead-title">
                 {column.onRename ? (
@@ -312,16 +401,19 @@ function BoardSurface(props: ModeSurfaceProps) {
                   <strong>{column.title}</strong>
                 )}
                 <small className={load.level === 'over' ? 'over' : undefined}>
-                  {[t('metrics.tasks', { count: column.items.length }), ...parts].join(' · ')}
+                  {[t('metrics.tasks', { count: load.taskCount }), ...parts].join(' · ')}
                 </small>
               </div>
               {column.action}
             </div>
             {/* A column is a list its cards take a place in, like a list's
-                group: the place follows the pointer between the cards (#20). */}
-            <RowListContext.Provider value={column.dropTarget ? {
+                group: the place follows the pointer between the cards (#20).
+                Its heading and its "Add task" stay put; the cards between
+                them are what scrolls (#300). */}
+            <ColumnBody>
+            <RowListContext.Provider value={column.dropTarget && props.sort === 'manual' ? {
               order: props.order ?? 'project',
-              ids: column.items.map((item) => item.id),
+              ids: column.items.filter((item) => !item.projection).map((item) => item.id),
               target: column.dropTarget,
               viewKey: props.viewKey,
             } : null}>
@@ -329,17 +421,18 @@ function BoardSurface(props: ModeSurfaceProps) {
               <DraggableTask
                 key={item.id}
                 item={item}
-                childrenOf={props.childrenOf}
+                childrenOf={columnChildrenOf}
                 onOpen={props.onOpen}
                 showProject={props.showProject}
-                showSection={column.accent === 'quick'}
+                showSection={column.accent === 'quick' || props.group === 'step'}
                 surface="card"
               />
             ))}
             </RowListContext.Provider>
-            {isOver && <div className="dropbar" aria-hidden="true" />}
+            {isOver && props.sort === 'manual' && <div className="dropbar" aria-hidden="true" />}
             {/* While a card hovers an empty column, its place stands where the text was. */}
-            {column.items.length === 0 && !isOver && <p className="empty">{t('group.empty')}</p>}
+            {column.items.length === 0 && (!isOver || props.sort !== 'manual') && <p className="empty">{t('group.empty')}</p>}
+            </ColumnBody>
             {/* Not a card: a card is a task, and the thing that makes one is
                 the end of the column rather than something sitting in it. */}
             {(column.onAddTask ?? props.addToGroup?.(column.id)) && (
@@ -355,8 +448,8 @@ function BoardSurface(props: ModeSurfaceProps) {
           );
 
           return column.dropTarget ? (
-            <Droppable target={column.dropTarget} key={column.id}>
-              {({ isOver }) => body(isOver)}
+            <Droppable target={column.dropTarget} scope={`board:${props.viewKey}:${column.id}`} key={column.id}>
+              {({ isOver }) => body(isOver && (props.sort === 'manual' || movingIds.some((id) => !column.items.some((it) => it.id === id))))}
             </Droppable>
           ) : (
             <div key={column.id}>{body(false)}</div>
@@ -364,20 +457,49 @@ function BoardSurface(props: ModeSurfaceProps) {
         })}
         {props.onAddSection && (
           <AddSectionColumn
-            onAdd={props.onAddSection}
-            onAdded={() => {
-              /* The new column lands just before this one; the page follows
-                 it, so what was made is on screen. */
+            onAdd={(name) => {
               const board = boardRef.current;
               if (board) {
-                window.requestAnimationFrame(() => board.scrollTo({
-                  left: board.scrollWidth, behavior: 'smooth',
-                }));
+                beforeAddScroll.current = board.scrollLeft;
+                // The Add tile moves right, but it must not anchor the viewport with it.
+                board.style.scrollSnapType = 'none';
+                board.style.overflowAnchor = 'none';
+              }
+              return props.onAddSection!(name);
+            }}
+            onAdded={() => {
+              /* Replace Add in the current viewport with the new section.
+                 The Add tile moving right must never pull earlier columns away. */
+              const board = boardRef.current;
+              if (board) {
+                window.requestAnimationFrame(() => {
+                  board.scrollLeft = beforeAddScroll.current;
+                  window.requestAnimationFrame(() => {
+                    board.scrollLeft = beforeAddScroll.current;
+                    const column = board.querySelector<HTMLElement>('.coladdsection')?.previousElementSibling;
+                    if (column) {
+                      const box = column.getBoundingClientRect();
+                      const viewport = board.getBoundingClientRect();
+                      const delta = box.right > viewport.right ? box.right - viewport.right
+                        : box.left < viewport.left ? box.left - viewport.left : 0;
+                      if (Math.abs(delta) > 1) board.scrollLeft += delta;
+                    }
+                    board.style.removeProperty('overflow-anchor');
+                    board.style.removeProperty('scroll-snap-type');
+                  });
+                });
               }
             }}
           />
         )}
       </div>
+      {selectionBox}
+      {/* Where the swiping is: drawn on a phone only, where the board is one column wide. */}
+      {slots > 1 && (
+        <div className="boarddots" aria-hidden="true">
+          {Array.from({ length: slots }, (_, index) => <i key={index} className={index === Math.min(at, slots - 1) ? 'on' : undefined} />)}
+        </div>
+      )}
     </div>
   );
 }
@@ -399,7 +521,7 @@ function AddSectionColumn({
   const [name, setName] = useState('');
   const fieldRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => { if (editing) fieldRef.current?.focus(); }, [editing]);
+  useEffect(() => { if (editing) fieldRef.current?.focus({ preventScroll: true }); }, [editing]);
 
   const cancel = () => { setEditing(false); setName(''); };
   const submit = () => {

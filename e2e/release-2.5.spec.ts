@@ -21,9 +21,9 @@ async function openAccount(page: Page, projects: Array<Record<string, unknown>>,
   await page.evaluate(async (version) => {
     localStorage.setItem('tde.token', 'fictitious-test-token-only');
     localStorage.setItem('onboarded', JSON.stringify(['account-test']));
-    const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open('todoist-enhancements', 1); request.onupgradeneeded = () => { const d = request.result; for (const [name, options] of [['snapshot', undefined], ['prefs', undefined], ['queue', { keyPath: 'uuid' }]] as const) if (!d.objectStoreNames.contains(name)) d.createObjectStore(name, options); }; request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+    const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open('todoist-enhancements'); request.onupgradeneeded = () => { const d = request.result; for (const [name, options] of [['snapshot', undefined], ['prefs', undefined], ['queue', { keyPath: 'uuid' }]] as const) if (!d.objectStoreNames.contains(name)) d.createObjectStore(name, options); }; request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
     const tx = db.transaction('prefs', 'readwrite');
-    tx.objectStore('prefs').put({ locale: 'en', onboarded: true, setupDone: true, seenVersion: version, estimateStorage: 'tag', hireNoteSeen: true }, 'preferences');
+    tx.objectStore('prefs').put({ locale: 'en', onboarded: true, setupDone: true, pomodoroAsked: true, seenVersion: version, estimateStorage: 'tag', hireNoteSeen: true }, 'preferences');
     await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error); });
     db.close();
   }, seenVersion);
@@ -94,9 +94,9 @@ async function openWorkspaceAccount(page: Page, options: { refuse?: string } = {
   await page.evaluate(async (version) => {
     localStorage.setItem('tde.token', 'fictitious-test-token-only');
     localStorage.setItem('onboarded', JSON.stringify(['account-test']));
-    const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open('todoist-enhancements', 1); request.onupgradeneeded = () => { const d = request.result; for (const [name, options] of [['snapshot', undefined], ['prefs', undefined], ['queue', { keyPath: 'uuid' }]] as const) if (!d.objectStoreNames.contains(name)) d.createObjectStore(name, options); }; request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+    const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open('todoist-enhancements'); request.onupgradeneeded = () => { const d = request.result; for (const [name, options] of [['snapshot', undefined], ['prefs', undefined], ['queue', { keyPath: 'uuid' }]] as const) if (!d.objectStoreNames.contains(name)) d.createObjectStore(name, options); }; request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
     const tx = db.transaction('prefs', 'readwrite');
-    tx.objectStore('prefs').put({ locale: 'en', onboarded: true, setupDone: true, seenVersion: version, estimateStorage: 'tag', hireNoteSeen: true }, 'preferences');
+    tx.objectStore('prefs').put({ locale: 'en', onboarded: true, setupDone: true, pomodoroAsked: true, seenVersion: version, estimateStorage: 'tag', hireNoteSeen: true }, 'preferences');
     await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error); });
     db.close();
   }, VERSION);
@@ -223,11 +223,41 @@ test('each choice has its mark: a lock, the workspace picture, a globe, and a se
 
 /* ---- the update window and the tour ---------------------------------------- */
 
-test('after an update that did not change the tour, the window offers no tour button (2.5.0)', async ({ page }) => {
-  await openAccount(page, [], '2.4.0');
+test('after an update that did not change the tour, the window offers no tour button', async ({ page }) => {
+  await openAccount(page, [], '2.27.0');
   const dialog = page.locator('.whatsnew');
-  await expect(dialog).toContainText('Choose who can access a project');
+  await expect(dialog).toContainText('Design polishes');
   await expect(dialog.getByRole('button', { name: /tour/i })).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: 'Show me', exact: true })).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: 'Got it' })).toBeVisible();
+});
+
+
+test('acknowledged changelog stays closed after stale settings sync and reload', async ({ page }) => {
+  test.skip(process.env.PLAYWRIGHT_DEV !== '1', 'Controlled Vite store fixture');
+  await openAccount(page, [], '2.6.0');
+  const dialog = page.locator('.whatsnew');
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Got it' }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.route('https://api.todoist.com/api/v1/sync', async (route) => {
+    await route.fulfill({ json: { full_sync: false, sync_token: 'stale', sync_status: {}, project_notes: [{
+      id: 'old-settings', project_id: 'inbox', item_id: null, is_deleted: false, posted_at: '2026-10-14T00:00:00Z',
+      content: 'Enhanced for Todoist · settings (edited by the app, please leave as is)\n\n' + JSON.stringify({ savedAt: Date.now() + 60000, seenVersion: '2.6.0', onboarded: true, setupDone: true, pomodoroAsked: true, estimateStorage: 'tag', hireNoteSeen: true }),
+    }] } });
+  });
+  await expect.poll(() => page.evaluate(async () => {
+    const path = performance.getEntriesByType('resource').map((entry) => entry.name).find((url) => /\/src\/store\/preferences\.ts(?:\?|$)/.test(url))!;
+    return (await import(path)).preferencesWriteTimer;
+  })).toBeNull();
+  await page.evaluate(async (version) => {
+    const path = performance.getEntriesByType('resource').map((entry) => entry.name).find((url) => /\/src\/store\/store\.ts(?:\?|$)/.test(url))!;
+    const { useStore } = await import(path);
+    await useStore.getState().refresh(); await useStore.getState().refresh();
+    if (useStore.getState().prefs.seenVersion !== version) throw new Error('Stale settings restored an older acknowledgement');
+  }, VERSION);
+  await expect(dialog).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await expect(dialog).toHaveCount(0);
 });

@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/db/idb', () => ({
   saveSnapshot: vi.fn(async () => {}),
-  clearAll: vi.fn(async () => {}),
+  clearSession: vi.fn(async () => {}),
+  reserveSnapshot: vi.fn(async () => ({ epoch: 'test', revision: 1 })),
   enqueue: vi.fn(async () => {}),
   dequeue: vi.fn(async () => {}),
 }));
@@ -78,6 +79,6 @@ it('sign-out cancels a pending snapshot save', async () => {
   await useStore.getState().disconnect();
   vi.advanceTimersByTime(1000);
   flushPersist();
-  expect(idb.clearAll).toHaveBeenCalled();
+  expect(idb.clearSession).toHaveBeenCalled();
   expect(idb.saveSnapshot).not.toHaveBeenCalled();
 });

@@ -1,3 +1,7 @@
+import { SurveyBanner } from '@/components/SurveyBanner';
+import { useSafeDisconnect } from '@/hooks/useSafeDisconnect';
+import { useDataSnapshot } from '@/hooks/useDataSnapshot';
+import { PrivacyInformation } from '@/components/PrivacyInformation';
 import { HireNote } from '@/components/HireNote';
 import { MacAppCard } from '@/components/MacApp';
 import { EstimateConversion } from '@/components/overlays/EstimateConversion';
@@ -5,8 +9,9 @@ import { canStoreDurations } from '@/domain/estimates';
 import { useEffect, useState } from 'react';
 import { BrandIcon, Icon, type IconName } from '@/components/Icon';
 import { Select } from '@/components/Select';
+import { COMPLETION_SOUNDS, playCompletionSound, type CompletionChoice, type CompletionSound } from '@/lib/completionSound';
 import { GroupOrderEditor, SidebarNavEditor } from '@/components/SidebarNavEditor';
-import { AccentChoice, BackgroundChoice, ThemeChoice, LayoutChoice, DensityChoice, EstimateStorageChoice, TaskChipsChoice, TaskOpenChoice } from '@/components/Choosers';
+import { AccentChoice, BackgroundChoice, DarkStyleChoice, ThemeChoice, LayoutChoice, DensityChoice, EstimateStorageChoice, TaskChipsChoice, TaskOpenChoice } from '@/components/Choosers';
 import { WorkspacePreview } from '@/components/WorkspacePreview';
 import { GroupPreview } from '@/components/GroupPreview';
 import { useT } from '@/hooks/useT';
@@ -15,18 +20,20 @@ import { avatarUrl } from '@/domain/colors';
 import { formatDuration, parseDurationInput } from '@/domain/estimates';
 import { defaultCapacity, weeklyCapacity, type DailyCapacity } from '@/domain/load';
 import { DATE_FORMATS, formatDay, type DateFormat } from '@/domain/dates';
-import { HOME_VIEWS, type HomeView } from '@/store/prefs';
-import { DEFAULT_WEEK_LABEL } from '@/domain/types';
+import { FALLBACK_HOME, HOME_VIEWS, type HomeView } from '@/store/prefs';
+import { DEFAULT_MONTH_LABEL, DEFAULT_WEEK_LABEL } from '@/domain/types';
 import { DUST_MONTHS, isDustMonths } from '@/domain/views';
 import type { Locale, TranslationKey } from '@/i18n';
-import { APP_NAME, AUTHOR, AUTHOR_AVATAR_URL, AUTHOR_GITHUB_URL, COFFEE_URL, GITHUB_URL, UPSTREAM_URL, VERSION } from '@/app-info';
+import { APP_NAME, AUTHOR, AUTHOR_AVATAR_URL, AUTHOR_GITHUB_URL, coffeeUrl, GITHUB_URL, UPSTREAM_URL, VERSION } from '@/app-info';
 import { karmaStanding } from '@/domain/karma';
+import { PomodoroDisplayChoice } from '@/components/PomodoroDisplayChoice';
 import { projectTree } from '@/store/selectors';
+import { intlDate } from '@/lib/intl';
 
 /** Where the things this app only reads are changed. */
-const TODOIST_ACCOUNT_URL = 'https://app.todoist.com/app/settings/account';
+const TODOIST_ACCOUNT_URL = 'https://app.todoist.com/app/settings/account?utm_source=todoist_enhanced&utm_medium=referral&utm_campaign=product&utm_content=settings-account';
 
-const SECTIONS = ['account', 'general', 'appearance', 'sidebar', 'lists', 'features', 'conflicts', 'about'] as const;
+const SECTIONS = ['account', 'general', 'appearance', 'sidebar', 'lists', 'features', 'conflicts', 'about', 'privacy'] as const;
 
 /** A date with two digits in the day and a month that is short in both
  *  languages, so every option in the list is the same length. */
@@ -36,7 +43,7 @@ type Section = (typeof SECTIONS)[number];
 /** The glyph beside each entry of the menu. */
 const SECTION_ICON: Record<Section, IconName> = {
   account: 'user', general: 'settings', appearance: 'palette', sidebar: 'sidebar',
-  lists: 'list', features: 'sparkles', conflicts: 'warning', about: 'info',
+  lists: 'list', features: 'sparkles', conflicts: 'warning', about: 'info', privacy: 'eye',
 };
 
 /**
@@ -51,8 +58,9 @@ export function SettingsView() {
   const prefs = useStore((s) => s.prefs);
   const setPrefs = useStore((s) => s.setPrefs);
   const setLocale = useStore((s) => s.setLocale);
-  const disconnect = useStore((s) => s.disconnect);
+  const disconnect = useSafeDisconnect();
   const user = useStore((s) => s.snapshot.user);
+  const workspaceList = useStore((s) => s.snapshot.workspaces);
   const karma = karmaStanding(user?.karma);
 
   const current = useCurrentSection();
@@ -62,7 +70,7 @@ export function SettingsView() {
   /* Monday-first labels. 8 January 2024 was a Monday; the capacity array is
      indexed Sunday-first, so the two are mapped rather than assumed equal. */
   const dayNames = Array.from({ length: 7 }, (_, i) =>
-    new Intl.DateTimeFormat(intl, { weekday: 'short' }).format(new Date(2024, 0, 8 + i)),
+    intlDate(intl, { weekday: 'short' }).format(new Date(2024, 0, 8 + i)),
   );
 
   /* A day that does not read as a duration is refused out loud, and keeps the
@@ -81,7 +89,7 @@ export function SettingsView() {
   const toggle = (key: keyof typeof prefs.conflicts) =>
     setPrefs({ conflicts: { ...prefs.conflicts, [key]: !prefs.conflicts[key] } });
 
-  const groupsInSidebar = projectTree(useStore((s) => s.snapshot), prefs.workspaceOrder);
+  const groupsInSidebar = projectTree(useDataSnapshot(), prefs.workspaceOrder);
 
   const weekly = weeklyCapacity(prefs.dailyCapacity, prefs.weeklyCapacityOverride);
 
@@ -94,6 +102,7 @@ export function SettingsView() {
 
       </div>
       <HireNote />
+      <SurveyBanner />
 
       <div className="settings">
         {/* The menu navigates the page rather than replacing it, so these are
@@ -179,7 +188,7 @@ export function SettingsView() {
                 <strong>{t('settings.coffeeCalloutTitle')}</strong>
                 <span>{t('settings.coffeeCalloutBody')}</span>
               </div>
-              <a className="btn coffee-btn" href={COFFEE_URL} target="_blank" rel="noreferrer noopener">
+              <a className="btn coffee-btn" href={coffeeUrl('settings')} target="_blank" rel="noreferrer noopener">
                 <Icon name="coffee" size="sm" />
                 {t('settings.coffeeCalloutAction')}
               </a>
@@ -230,14 +239,29 @@ export function SettingsView() {
 
             <Row title={t('settings.homepage')} hint={t('settings.homepageHint')}>
               <Select
-                value={prefs.homepage}
+                value={prefs.homepage === 'matrix' && !prefs.eisenhowerEnabled ? FALLBACK_HOME : prefs.homepage}
                 onChange={(value) => setPrefs({ homepage: value as HomeView })}
                 ariaLabel={t('settings.homepage')}
-                options={HOME_VIEWS.map((view) => ({ value: view, label: t(`nav.${view}` as TranslationKey) }))}
+                options={HOME_VIEWS.filter((view) => view !== 'matrix' || prefs.eisenhowerEnabled).map((view) => ({ value: view, label: t(`nav.${view}` as TranslationKey) }))}
               />
             </Row>
             <Row title={t('settings.naturalDates')} hint={t('settings.naturalDatesHint')}>
               <Switch checked={prefs.naturalDates} onChange={() => setPrefs({ naturalDates: !prefs.naturalDates })} label={t('settings.naturalDates')} />
+            </Row>
+            <Row title={t('settings.completionSoundChoice')} hint={t('settings.completionSoundChoiceHint')}>
+              <Select
+                value={prefs.completionSoundChoice}
+                onChange={(value) => { setPrefs({ completionSoundChoice: value as CompletionChoice }); if (value !== 'none') playCompletionSound(value as CompletionSound); }}
+                ariaLabel={t('settings.completionSoundChoice')}
+                options={[
+                  { value: 'none', label: t('settings.sound.none') },
+                  ...COMPLETION_SOUNDS.map((sound) => ({
+                    value: sound,
+                    label: t(`settings.sound.${sound}` as TranslationKey),
+                    action: { icon: 'volume' as const, label: t('settings.soundListen'), run: () => playCompletionSound(sound) },
+                  })),
+                ]}
+              />
             </Row>
             <Row title={t('settings.searchSections')} hint={t('settings.searchSectionsHint')}>
               <Switch checked={prefs.includeSectionsInSearch} onChange={() => setPrefs({ includeSectionsInSearch: !prefs.includeSectionsInSearch })} label={t('settings.searchSections')} />
@@ -257,6 +281,11 @@ export function SettingsView() {
             <Row title={t('settings.theme')} hint={t('settings.themeHint')} wide>
               <ThemeChoice value={prefs.theme} onChange={(value) => setPrefs({ theme: value })} />
             </Row>
+            {prefs.theme !== 'light' && (
+              <Row title={t('settings.darkStyle')} hint={t('settings.darkStyleHint')} wide>
+                <DarkStyleChoice value={prefs.darkStyle} onChange={(value) => setPrefs({ darkStyle: value })} />
+              </Row>
+            )}
             <Row title={t('settings.layout')} hint={t('settings.layoutHint')} wide>
               <LayoutChoice value={prefs.layout} onChange={(value) => setPrefs({ layout: value })} />
             </Row>
@@ -286,7 +315,8 @@ export function SettingsView() {
             {groupsInSidebar.length > 1 && (
               <Row title={t('settings.workspaceOrder')} hint={t('settings.workspaceOrderHint')} wide>
                 <div className="wsgroups"><GroupOrderEditor
-                  groups={groupsInSidebar.map((g) => ({ id: g.workspaceId ?? 'personal', name: g.name ?? t('nav.myProjects') }))}
+                  groups={groupsInSidebar.map((g) => ({ id: g.workspaceId ?? 'personal', name: g.name ?? t('nav.myProjects'), avatar: true,
+                    logo: g.workspaceId ? workspaceList[g.workspaceId]?.logo_big ?? null : user?.avatar_big ?? null }))}
                   onChange={(workspaceOrder) => setPrefs({ workspaceOrder })}
                 /></div>
               </Row>
@@ -314,6 +344,9 @@ export function SettingsView() {
           {/* Settings that shape the product rather than its formatting. */}
           <section className="setsection" id="features">
             <h2>{t('settings.features')}</h2>
+            <Row title={t('pomodoro.title')} hint={t('pomodoro.settingsIntro')} wide>
+              <PomodoroDisplayChoice value={prefs.pomodoroDisplay} onChange={(pomodoroDisplay) => setPrefs({ pomodoroDisplay, pomodoroAsked: true })} />
+            </Row>
             {/* How the pages are laid out, in one place, with a picture of it. */}
             <h3 className="setsubhead">{t('settings.groupOrganisation')}</h3>
             <p className="setgroup-hint">{t('settings.groupOrganisationHint')}</p>
@@ -338,6 +371,18 @@ export function SettingsView() {
                   const next = event.target.value.trim().replace(/^@/, '');
                   setPrefs({ weekLabel: next || DEFAULT_WEEK_LABEL });
                   event.target.value = next || DEFAULT_WEEK_LABEL;
+                }}
+              />
+            </Row>
+            <Row title={t('settings.monthLabel')} hint={t('settings.monthLabelHint')}>
+              <input
+                className="estinput"
+                defaultValue={prefs.monthLabel}
+                aria-label={t('settings.monthLabel')}
+                onBlur={(event) => {
+                  const next = event.target.value.trim().replace(/^@/, '');
+                  setPrefs({ monthLabel: next || DEFAULT_MONTH_LABEL });
+                  event.target.value = next || DEFAULT_MONTH_LABEL;
                 }}
               />
             </Row>
@@ -506,7 +551,7 @@ export function SettingsView() {
               it is not one of theirs. The sign-in screen carries that line
               for anyone who has not connected yet; this carries it for
               everyone who has. */}
-          <section className="setsection last" id="about">
+          <section className="setsection" id="about">
             <h2>{t('settings.about')}</h2>
             <div className="setrow">
               <div>
@@ -541,7 +586,7 @@ export function SettingsView() {
             </div>
             {/* The author: supporting the project first, then where to follow the author, each in its network's colours (#231). */}
             <div className="alinks social">
-              <a className="btn social coffee" href={COFFEE_URL} target="_blank" rel="noreferrer noopener">
+              <a className="btn social coffee" href={coffeeUrl('settings-social')} target="_blank" rel="noreferrer noopener">
                 <Icon name="coffee" size="sm" />
                 {t('settings.support')}
               </a>
@@ -555,6 +600,13 @@ export function SettingsView() {
             <p className="setlegal">
               {t('connect.legal', { author: AUTHOR })}
             </p>
+          </section>
+          <section className="setsection last" id="privacy">
+            <h2>{t('settings.privacy')}</h2>
+            <details className="privacy-disclosure">
+              <summary><span>{t('privacy.summary')}</span><Icon name="caret" size="sm" /></summary>
+              <PrivacyInformation />
+            </details>
           </section>
         </div>
       </div>

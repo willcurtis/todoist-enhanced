@@ -1,10 +1,20 @@
+import { EmptyState } from '@/components/EmptyState';
+import { stepLabel, type Step } from '@/domain/steps';
+import { TableSurface } from '@/components/TableSurface';
+import { pageClass } from '@/domain/pageLayout';
+import { CalendarSurface } from '@/components/CalendarSurface';
+import { useProjectPeople } from '@/hooks/useProjectPeople';
+import { useProjectCompleted } from '@/hooks/useProjectCompleted';
+import { InsightsButton } from '@/components/InsightsButton';
 import { HireNote } from '@/components/HireNote';
 import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from 'react';
 import { PageHeader } from '@/components/PageHeader';
 import { SubtasksProvider } from '@/components/TaskRow';
 import { DisplayMenu } from '@/components/DisplayMenu';
+import { PomodoroButton } from '@/components/PomodoroButton';
 import { TaskGroup } from '@/components/TaskGroup';
 import { ModeSurface } from '@/components/ModeSurface';
+import { MatrixSurface } from '@/components/MatrixBoard';
 import { EditableDescription } from '@/components/EditableDescription';
 import { EditableTitle } from '@/components/EditableTitle';
 import { ProjectMenu } from '@/components/ProjectMenu';
@@ -12,8 +22,10 @@ import type { ProjectSheetTarget } from '@/components/overlays/ProjectSheet';
 import { AddSectionLine } from '@/components/AddSectionLine';
 import { useConfirm } from '@/components/overlays/Confirm';
 import { Icon } from '@/components/Icon';
-import { ProjectIcon, ProjectIconGrid } from '@/components/ProjectIconPicker';
-import { markerStyle } from '@/domain/colors';
+import { ProjectIcon, ProjectIconGrid } from '@/components/ProjectIcon';
+import { colorValue, markerStyle } from '@/domain/colors';
+import { COLOUR_CHOICES } from '@/components/overlays/ProjectSheet';
+import type { TranslationKey } from '@/i18n';
 import { TimePanel } from '@/components/TimePanel';
 import { useT } from '@/hooks/useT';
 import { useTimePill } from '@/hooks/useTimePill';
@@ -23,10 +35,13 @@ import type { Item } from '@/domain/types';
 import { useStore } from '@/store/store';
 import { newUuid } from '@/api/commands';
 import { viewPrefs } from '@/store/prefs';
-import { applyFilters, pullQuick, rootItems, sortItems } from '@/store/selectors';
+import { applyFilters, groupRoots, pullQuick, sortItems } from '@/store/selectors';
 import { summariseLoad } from '@/domain/load';
 import { readProjectIcon, stripProjectIcon, withProjectIcon } from '@/domain/projectIcons';
 import { bySectionOrder } from '@/domain/orderKey';
+import { ProjectViewTabs } from '@/components/ProjectViewTabs';
+import { useActiveViewKey, useProjectViews } from '@/hooks/useProjectViews';
+import { PROJECT_GROUPS } from '@/components/DisplayMenu';
 
 interface ProjectViewProps {
   projectId: string;
@@ -75,8 +90,9 @@ function ProjectBody({
     return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', escape); };
   }, [iconOpen]);
   const { t } = useT();
+  useProjectPeople(projectId);
   const timePill = useTimePill();
-  const { snapshot, items, childrenOf } = useData();
+  const { snapshot, items, childrenOf } = useData(`project:${projectId}`);
   const prefs = useStore((s) => s.prefs);
   const updateProjectFields = useStore((s) => s.updateProjectFields);
   const updateSectionFields = useStore((s) => s.updateSectionFields);
@@ -143,7 +159,9 @@ function ProjectBody({
     setTimeout(focus, 30);
     await created;
   };
-  const viewKey = `project:${projectId}`;
+  /* The settings this page reads are those of its active saved view (#333). */
+  const projectViews = useProjectViews(projectId);
+  const viewKey = projectViews.activeKey;
   const current = viewPrefs(prefs, viewKey);
   const hireNoteOpen = useStore((s) => s.hireNote);
   /* A row of the project's own tasks (or of the Scheduled list), under Quick; elsewhere under the header. */
@@ -158,22 +176,21 @@ function ProjectBody({
    * So rather than a separate list, it's folded in here, upstream of every
    * grouping below, and comes out the other side sitting where it belongs.
    *
-   * Todoist keeps a completed task in `snapshot.items` (checked, but
+   * Todoist keeps a task ticked on this device in `snapshot.items` (checked, but
    * otherwise intact — see ReviewView's own DoneRow), which is what makes
-   * this possible without a second fetch.
+   * this possible for those; the older ones are fetched (#229).
    */
+  const history = useProjectCompleted(projectId, current.filters.showCompleted);
   const pool0 = useMemo(() => {
-    const openRoots = rootItems(items).filter((i) => i.project_id === projectId);
-    const roots = current.filters.showCompleted
-      ? [
-          ...openRoots,
-          ...Object.values(snapshot.items).filter(
-            (i) => i.project_id === projectId && i.checked && !i.is_deleted && !i.parent_id,
-          ),
-        ]
-      : openRoots;
-    return roots;
-  }, [items, projectId, current.filters.showCompleted, snapshot]);
+    const openRoots = groupRoots(items.filter((i) => i.project_id === projectId), current.group === 'none' ? 'section' : current.group, current.filters.showSubtasks);
+    if (!current.filters.showCompleted) return openRoots;
+    const ticked = Object.values(snapshot.items).filter(
+      (i) => i.project_id === projectId && i.checked && !i.is_deleted && !i.parent_id,
+    );
+    /* What the sync still holds wins over the history's copy of the same task. */
+    const known = new Set([...openRoots, ...ticked].map((i) => i.id));
+    return [...openRoots, ...ticked, ...history.filter((i) => !known.has(i.id) && !snapshot.items[i.id])];
+  }, [items, projectId, current.filters.showCompleted, current.filters.showSubtasks, current.group, snapshot, history]);
   const scoped = useMemo(
     () => applyFilters(pool0, current.filters, snapshot, childrenOf),
     [pool0, current.filters, snapshot, childrenOf],
@@ -185,7 +202,7 @@ function ProjectBody({
      there (#154). A board grouped by something other than the sections keeps
      its columns whole. */
   const split = useMemo(
-    () => current.mode === 'board' && current.group !== 'none'
+    () => current.mode === 'table' || (current.mode === 'board' && current.group !== 'none')
       ? { quick: [], rest: scoped }
       : pullQuick(scoped, prefs.showQuickGroup, current.sort, childrenOf, 'project', snapshot),
     [scoped, current.mode, current.group, current.sort, prefs.showQuickGroup, childrenOf, snapshot],
@@ -302,7 +319,7 @@ function ProjectBody({
   ) : undefined;
 
   return (
-    <div className="page">
+    <div className={pageClass(current)}>
       <PageHeader
         hireNote={!hireInList}
         title={
@@ -344,6 +361,17 @@ function ProjectBody({
                       setIconOpen(false);
                     }}
                   />
+                  <span className="fieldlabel project-picker-color-label">{t('project.colour')}</span>
+                  <div className="swatches" role="radiogroup" aria-label={t('project.colour')}>
+                    {COLOUR_CHOICES.map((choice) => (
+                      <button key={choice} type="button" role="radio" className={`swatch${project.color === choice ? ' selected' : ''}`}
+                        style={{ '--swatch': colorValue(choice) } as React.CSSProperties}
+                        aria-label={t(`colour.${choice}` as TranslationKey)} aria-checked={project.color === choice}
+                        onClick={() => void updateProjectFields(projectId, { color: choice })}>
+                        {project.color === choice && <Icon name="check" size="sm" />}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
             </span>
@@ -373,18 +401,17 @@ function ProjectBody({
         )}
         actions={
           <>
+            <PomodoroButton />
             <DisplayMenu
               viewKey={viewKey}
               pageItems={pool0}
-              modes={['list', 'board']}
-              groups={['none', 'scheduled', 'priority', 'label', 'estimate', 'day']}
+              modes={['list', 'board', 'table', 'calendar', 'matrix']}
+              groups={PROJECT_GROUPS}
               completedToggle
               showWorkspaces={false}
+              scope={projectViews.tabs.length > 1 ? t('views.displayScope', { name: projectViews.active.name }) : undefined}
             />
-            <button className="btn accent" onClick={onInsights}>
-              <Icon name="trend" />
-              {t('toolbar.insights')}
-            </button>
+            <InsightsButton onClick={onInsights} />
             {/* The same menu the sidebar row carries, asked from the page it
                 is about. */}
             <span className="pmenu-wrap">
@@ -420,15 +447,32 @@ function ProjectBody({
         onOpenUnestimated={load.unestimatedCount > 0 ? onUnestimated : undefined}
         time={timePill}
       />
-      <TimePanel
+      <ProjectViewTabs api={projectViews} />
+      {current.mode !== 'calendar' && <TimePanel
         pageItems={scoped}
         pageLabel={project.name}
         onOpen={onOpen}
         onUnestimated={onUnestimated}
-      />
+      />}
 
 
-      {current.mode === 'board' ? (
+      {current.mode === 'list' && project.inbox_project && sections.length === 0 && !current.filters.showCompleted && !items.some((item) => item.project_id === projectId && !item.checked && !item.is_deleted) ? (
+        <EmptyState view="inbox" onAdd={() => onAddTaskTo({ projectId })} />
+      ) : current.mode === 'table' && current.group === 'none' ? (
+        <TableSurface viewKey={viewKey} childrenOf={childrenOf} onOpen={onOpen} onAddSection={(index) => void addSection(index)}
+          groups={[
+            { items: looseItems, childrenOf, onOpen,
+              dropTarget: { kind: 'section', sectionId: null, projectId }, reorderable: 'project', onAddTask: () => onAddTaskTo({ projectId }) },
+            ...sectionGroups.map((group) => ({ title: group.title, items: group.items, childrenOf, onOpen,
+              sectionId: group.id, projectId, reorderable: 'project' as const,
+              dropTarget: { kind: 'section' as const, sectionId: group.id, projectId },
+              onAddTask: () => onAddTaskTo({ projectId, sectionId: group.id }) })),
+          ]} />
+      ) : current.mode === 'matrix' ? (
+        <MatrixSurface items={scoped} childrenOf={childrenOf} sort={current.sort} showSubtasks={current.filters.showSubtasks} matrix={current.matrix} onOpen={onOpen} />
+      ) : current.mode === 'calendar' ? (
+        <CalendarSurface key={viewKey} viewKey={viewKey} items={pool0} onOpen={onOpen} onAddTaskTo={onAddTaskTo} />
+      ) : current.mode === 'board' ? (
         <ModeSurface
           items={scoped}
           childrenOf={childrenOf}
@@ -445,6 +489,8 @@ function ProjectBody({
             ? (name) => { void createSection(projectId, sections.length, name); }
             : undefined}
           addToGroup={(key) => {
+            if (current.group === 'step') return () => onAddTaskTo({ projectId, labels: [stepLabel(key as Step)] });
+            if (current.group === 'assignee') return () => onAddTaskTo({ projectId, responsibleUid: key === 'none' ? null : key });
             if (current.group === 'day' && key !== 'none') {
               return () => onAddTaskTo({ projectId, date: key });
             }
@@ -559,6 +605,8 @@ function ProjectBody({
              no sense on the one page where both halves of the answer are
              known. */
           addToGroup={(key) => {
+            if (current.group === 'step') return () => onAddTaskTo({ projectId, labels: [stepLabel(key as Step)] });
+            if (current.group === 'assignee') return () => onAddTaskTo({ projectId, responsibleUid: key === 'none' ? null : key });
             if (current.group === 'day' && key !== 'none') {
               return () => onAddTaskTo({ projectId, date: key });
             }
@@ -582,8 +630,9 @@ function ProjectBody({
 
 export function ProjectView(props: ProjectViewProps) {
   const prefs = useStore((s) => s.prefs);
+  const viewKey = useActiveViewKey(props.projectId);
   return (
-    <SubtasksProvider value={viewPrefs(prefs, `project:${props.projectId}`).filters.showSubtasks}>
+    <SubtasksProvider value={viewPrefs(prefs, viewKey).filters.showSubtasks}>
       <ProjectBody {...props} />
     </SubtasksProvider>
   );

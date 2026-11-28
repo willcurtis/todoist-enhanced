@@ -1,3 +1,4 @@
+import { useDismissiblePopover } from '@/hooks/useDismissiblePopover';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon, type IconName } from './Icon';
@@ -10,12 +11,21 @@ export interface SelectOption {
   label: string;
   /** A Todoist colour name, drawn as the project marker beside the label. */
   marker?: string;
+  visual?: ReactNode;
   /** Drawn in place of a marker, where the option is not a project. */
   icon?: IconName;
   /** Indented under the option above it, as a section is under its project. */
   sub?: boolean;
   /** What the face says once this is chosen, when the label alone would not place it. */
   face?: string;
+  /** A sentence under the label, in the list and, in a `row`, on the closed control too. */
+  hint?: string;
+  /** Context displayed beside this option only while searching. */
+  searchHint?: string;
+  /** A destructive entry, drawn in red ("Remove from project"). */
+  danger?: boolean;
+  /** A small button at the right of the row that does something without choosing it (a preview). */
+  action?: { icon: IconName; label: string; run: () => void };
 }
 
 interface SelectProps {
@@ -34,7 +44,7 @@ interface SelectProps {
    * How the closed control is drawn: a field (a labelled box with a caret),
    * or a chip in a row of them, the composer's planning line (#113).
    */
-  variant?: 'field' | 'chip';
+  variant?: 'field' | 'chip' | 'icon' | 'row';
   /** A chip standing for nothing set yet: a dashed "+ label" rather than a value. */
   unset?: boolean;
   /** What an unset chip says. */
@@ -45,6 +55,14 @@ interface SelectProps {
   tint?: string;
   /** The list is exactly as wide as the control, however long its options are. */
   matchWidth?: boolean;
+  maxPopupWidth?: number;
+  popupClassName?: string;
+  /** Group projects before sections in search results. */
+  flattenSearch?: boolean;
+  /** Drawn as it is but greyed, and it does not open: the value can be read, not changed. */
+  disabled?: boolean;
+  /** What a greyed control says when pointed at. */
+  title?: string;
 }
 
 /**
@@ -62,11 +80,13 @@ interface SelectProps {
  */
 export function Select({
   label, value, options, onChange, ariaLabel, placeholder, searchable: searchableProp,
-  variant = 'field', unset = false, unsetLabel, chipIcon, tint, matchWidth = false,
+  variant = 'field', unset = false, unsetLabel, chipIcon, tint, matchWidth = false, maxPopupWidth, popupClassName, disabled = false, title, flattenSearch = false,
 }: SelectProps) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
+  /* The list scrolls to follow the keyboard, never the pointer: scrolling under a moving mouse made it run away. */
+  const pointerMoved = useRef(false);
   const [query, setQuery] = useState('');
   const [position, setPosition] = useState<{ top: number; left: number; width: number } | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -82,9 +102,12 @@ export function Select({
   );
   const filtered = useMemo(() => {
     if (!query.trim()) return options;
-    return options.filter((option) =>
+    const matches = options.filter((option) =>
       matchesSearch(`${option.label} ${option.face ?? ''}`, query));
-  }, [options, query]);
+    return flattenSearch
+      ? [...matches.filter((option) => !option.sub), ...matches.filter((option) => option.sub)]
+      : matches;
+  }, [options, query, flattenSearch]);
 
   // Opening starts on what is already chosen, not at the top of the list.
   useEffect(() => {
@@ -109,41 +132,24 @@ export function Select({
     const top = below + height > window.innerHeight - margin
       ? Math.max(margin, button.top - height - 4)
       : below;
-    setPosition({ top, left: button.left, width: button.width });
-  }, [open, filtered.length, searchable]);
+    const width = Math.min(button.width, window.innerWidth - margin * 2, maxPopupWidth ?? Infinity);
+    const popupWidth = matchWidth ? width : Math.min(maxPopupWidth ?? Infinity, Math.max(width, listRef.current?.offsetWidth ?? width));
+    const left = Math.max(margin, Math.min(button.left, window.innerWidth - margin - popupWidth));
+    setPosition({ top, left, width });
+  }, [open, filtered.length, searchable, matchWidth, maxPopupWidth]);
 
+  useDismissiblePopover(open, buttonRef, listRef, () => setOpen(false));
   useEffect(() => {
     if (!open) return;
-    const dismiss = (event: MouseEvent) => {
-      if (listRef.current?.contains(event.target as Node)) return;
-      if (buttonRef.current?.contains(event.target as Node)) return;
-      setOpen(false);
-    };
-    /* Escape closes the list wherever the caret happens to be, and goes no
-       further: opened from inside a dialog, the list is in front of it, and
-       one Escape should put away one thing. The handler on the button below
-       only fires while the button itself has focus, which it does not once
-       the list has taken it. */
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.stopPropagation();
-      setOpen(false);
-      buttonRef.current?.focus();
-    };
-    document.addEventListener('mousedown', dismiss);
-    document.addEventListener('keydown', onKey);
     const close = () => setOpen(false);
     window.addEventListener('resize', close);
-    return () => {
-      document.removeEventListener('mousedown', dismiss);
-      document.removeEventListener('keydown', onKey);
-      window.removeEventListener('resize', close);
-    };
+    return () => window.removeEventListener('resize', close);
   }, [open]);
 
   // The highlighted row is kept in view as the highlight moves.
   useEffect(() => {
     if (!open) return;
+    if (pointerMoved.current) { pointerMoved.current = false; return; }
     listRef.current
       ?.querySelector<HTMLElement>('[data-active="true"]')
       ?.scrollIntoView({ block: 'nearest' });
@@ -177,6 +183,7 @@ export function Select({
   }
 
   function onKeyDown(event: React.KeyboardEvent) {
+    pointerMoved.current = false;
     if (!open) {
       if (['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(event.key)) {
         event.preventDefault();
@@ -203,13 +210,14 @@ export function Select({
 
   const list = open && (
     <div
-      className="popover listbox"
+      className={`popover listbox${popupClassName ? ` ${popupClassName}` : ''}`}
       aria-label={ariaLabel ?? label}
       ref={listRef}
       style={{
         top: position?.top ?? -9999,
         left: position?.left ?? -9999,
         minWidth: position?.width,
+        maxWidth: maxPopupWidth ? `min(${maxPopupWidth}px, calc(100vw - 16px))` : 'calc(100vw - 16px)',
         ...(matchWidth ? { width: position?.width, maxWidth: position?.width } : {}),
         visibility: position ? undefined : 'hidden',
       }}
@@ -236,16 +244,30 @@ export function Select({
           role="option"
           aria-selected={option.value === value}
           data-active={at === active || undefined}
-          className={`opt${at === active ? ' active' : ''}${option.sub ? ' sectionopt' : ''}`}
-          onMouseEnter={() => setActive(at)}
+          className={`opt${at === active ? ' active' : ''}${option.sub && !(flattenSearch && query.trim()) ? ' sectionopt' : ''}${option.danger ? ' danger' : ''}`}
+          onMouseEnter={() => { pointerMoved.current = true; setActive(at); }}
           onMouseDown={(event) => { event.preventDefault(); choose(at); }}
         >
+          {option.visual}
           {option.icon && <Icon name={option.icon} size="sm" />}
           {option.marker !== undefined && (
             <span className="hash" style={markerStyle(option.marker)}>#</span>
           )}
-          <span className="listbox-label">{option.label}</span>
+          {option.hint
+            ? <span className="listbox-text"><span className="listbox-label">{option.label}</span><small>{option.hint}</small></span>
+            : <span className="listbox-label">{option.label}</span>}
+          {flattenSearch && query.trim() && option.searchHint && <small className="listbox-search-hint" title={option.searchHint}>{option.searchHint}</small>}
           {option.value === value && <Icon name="check" size="sm" />}
+          {option.action && (
+            <span
+              role="button"
+              tabIndex={-1}
+              className="opt-action"
+              aria-label={option.action.label}
+              title={option.action.label}
+              onMouseDown={(event) => { event.preventDefault(); event.stopPropagation(); option.action?.run(); }}
+            ><Icon name={option.action.icon} size="sm" /></span>
+          )}
         </button>
       ))}
       </div>
@@ -253,24 +275,30 @@ export function Select({
   );
 
   const chip = variant === 'chip';
+  const compact = variant === 'icon';
+  const row = variant === 'row';
 
   return (
-    <span className={`fselect${chip ? ' inchips' : ''}`}>
-      {label && !chip && <span className="fselect-label">{label}</span>}
+    <span className={`fselect${chip ? ' inchips' : ''}${compact ? ' as-icon' : ''}${row ? ' as-row' : ''}`}>
+      {label && !chip && !compact && <span className="fselect-label">{label}</span>}
       <button
         type="button"
         ref={buttonRef}
         style={chip && !unset ? (tint ? ({ '--marker': tint } as React.CSSProperties) : current?.marker ? markerStyle(current.marker) : undefined) : undefined}
-        className={`fselect-face${chip ? ' chipface' : ''}${chip && !unset && (tint || current?.marker) ? ' tinted' : ''}${chip && unset ? ' unset' : ''}${open ? ' open' : ''}${quiet ? ' quiet' : ''}`}
+        className={`fselect-face${chip ? ' chipface' : ''}${row ? ' rowface' : ''}${chip && !unset && (tint || current?.marker) ? ' tinted' : ''}${chip && unset ? ' unset' : ''}${open ? ' open' : ''}${quiet ? ' quiet' : ''}`}
         aria-haspopup="listbox"
         aria-expanded={open}
+        disabled={disabled}
+        title={title}
         aria-label={ariaLabel ?? label}
         onClick={() => setOpen((v) => !v)}
         onBlur={() => setQuiet(false)}
         onKeyDown={(event) => { setQuiet(false); onKeyDown(event); }}
       >
+        {compact ? chipIcon : <>
         {chip && chipIcon ? chipIcon : (
           <>
+            {current?.visual}
             {current?.icon && <Icon name={current.icon} size="sm" />}
             {current?.marker !== undefined && (
               <span className="hash" style={markerStyle(current.marker)}>#</span>
@@ -278,10 +306,18 @@ export function Select({
           </>
         )}
         {/* Cut with an ellipsis when it is long; the whole of it on hover. */}
+        {row && current ? (
+          <span className="fselect-value rowtext">
+            <strong>{current.label}</strong>
+            {current.hint && <small>{current.hint}</small>}
+          </span>
+        ) : (
         <span className="fselect-value" title={current?.face ?? current?.label}>
           {chip && unset ? (unsetLabel ?? label) : current?.face ?? current?.label ?? placeholder ?? ''}
         </span>
+        )}
         {!chip && <Icon name="caret" size="sm" />}
+        </>}
       </button>
       {list && createPortal(list, document.body)}
     </span>

@@ -1,3 +1,4 @@
+import { useDataSnapshot } from '@/hooks/useDataSnapshot';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon } from './Icon';
@@ -5,6 +6,7 @@ import { COMPLETION_LINGER_MS } from './TaskRow';
 import { useT } from '@/hooks/useT';
 import { useData } from '@/hooks/useData';
 import { useStore } from '@/store/store';
+import { completionTick } from '@/store/tick';
 import { rootItems } from '@/store/selectors';
 import { effectiveEstimate, formatDuration, parseDurationInput } from '@/domain/estimates';
 import {
@@ -280,7 +282,7 @@ export function TimePanel({ pageItems, pageLabel, onOpen, onUnestimated }: TimeP
 function TimeRow({ item, when, onOpen }: { item: Item; when: FitBucketKey; onOpen: (id: string) => void }) {
   const { t, locale } = useT();
   const { childrenOf } = useData();
-  const snapshot = useStore((s) => s.snapshot);
+  const snapshot = useDataSnapshot();
   const toggleTask = useStore((s) => s.toggleTask);
   const picked = useStore((s) => s.selection.includes(item.id));
   const toggleSelection = useStore((s) => s.toggleSelection);
@@ -295,6 +297,7 @@ function TimeRow({ item, when, onOpen }: { item: Item; when: FitBucketKey; onOpe
      task leaves a moment later, so a wrong click is not simply a vanished row. */
   const complete = () => {
     if (settling) return;
+    completionTick(item);
     setSettling(true);
     timer.current = setTimeout(() => { void toggleTask(item.id); }, COMPLETION_LINGER_MS);
   };

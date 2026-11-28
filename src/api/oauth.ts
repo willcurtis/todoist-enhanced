@@ -15,6 +15,10 @@
  */
 
 import { sessionGet, sessionRemove, sessionSet } from '@/lib/sessionStore';
+import { networkTurn, recordNetworkAttempt } from './networkPolicy';
+import { pauseForServer, retryDeadline, retryDelay } from './throttle';
+import { sessionSignal } from './session';
+import { leaseTurn } from '@/db/lease';
 
 export const OAUTH_CLIENT_ID = `${__PUBLIC_URL__}oauth/client.json`;
 const AUTHORIZE_URL = 'https://app.todoist.com/oauth/authorize';
@@ -26,6 +30,8 @@ const CREDENTIALS_KEY = 'tde.oauth';
 const PENDING_KEY = 'tde.oauth.pending';
 /** Renew a little before the hour is up rather than on the first refusal. */
 const RENEW_MARGIN_MS = 60_000;
+export const OAUTH_TIMEOUT_MS = 20_000;
+let credentialGeneration = 0;
 
 export interface OAuthCredentials {
   accessToken: string;
@@ -41,19 +47,18 @@ interface TokenResponse {
   error?: string;
 }
 
-export const OAUTH_TIMEOUT_MS = 20_000;
-
-/** The deadline includes the response body; a stalled refresh must release its lock. */
-async function tokenRequest(options: RequestInit): Promise<{ ok: boolean; status: number; body: TokenResponse }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), OAUTH_TIMEOUT_MS);
-  try {
-    const response = await fetch(TOKEN_URL, { ...options, signal: controller.signal });
-    const body = await response.json() as TokenResponse;
-    return { ok: response.ok, status: response.status, body };
-  } finally {
-    clearTimeout(timer);
-  }
+/** Token exchanges share the same budget and server pause as other API calls. */
+async function tokenRequest(body: URLSearchParams, signal: AbortSignal): Promise<{ response: Response; body: TokenResponse }> {
+  return networkTurn(async () => {
+    if (retryDeadline()) throw new Error('Todoist asked us to wait before retrying');
+    recordNetworkAttempt(3);
+    const response = await fetch(TOKEN_URL, {
+      method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString(),
+    });
+    const text = await response.text();
+    if (response.status === 429) pauseForServer(retryDelay(response.headers.get('retry-after'), text) ?? 1000);
+    return { response, body: JSON.parse(text) as TokenResponse };
+  }, 3, signal);
 }
 
 /* ---------- Storage ---------- */
@@ -68,6 +73,7 @@ export function readCredentials(): OAuthCredentials | null {
 }
 
 function writeCredentials(credentials: OAuthCredentials | null): void {
+  credentialGeneration += 1;
   try {
     if (credentials) localStorage.setItem(CREDENTIALS_KEY, JSON.stringify(credentials));
     else localStorage.removeItem(CREDENTIALS_KEY);
@@ -76,11 +82,7 @@ function writeCredentials(credentials: OAuthCredentials | null): void {
   }
 }
 
-let credentialGeneration = 0;
-export const forgetCredentials = (): void => {
-  credentialGeneration += 1;
-  writeCredentials(null);
-};
+export const forgetCredentials = (): void => writeCredentials(null);
 
 function fromResponse(body: TokenResponse, previous: OAuthCredentials | null): OAuthCredentials {
   return {
@@ -136,7 +138,8 @@ export function builtForElsewhere(): string | null {
 /** Leaves for Todoist's consent page. The page is gone after this. */
 export async function beginSignIn(): Promise<boolean> {
   const verifier = randomString(64);
-  const state = randomString(24);
+  const desktop = window.enhancedDesktop?.openSignIn;
+  const state = `${desktop ? (window.enhancedDesktop?.testMode ? 'desktop_test_' : 'desktop_') : ''}${randomString(24)}`;
   /* The verifier has to survive the round trip through Todoist's page, and this
      is the only place it can. With site storage blocked it cannot, so the page
      stays where it is and says so, rather than leaving for a sign-in that could
@@ -153,7 +156,10 @@ export async function beginSignIn(): Promise<boolean> {
   url.searchParams.set('redirect_uri', redirectUri());
   url.searchParams.set('code_challenge', await challengeOf(verifier));
   url.searchParams.set('code_challenge_method', 'S256');
-  window.location.assign(url.toString());
+  if (desktop) {
+    const opened = await desktop(url.toString());
+    if (!opened) { sessionRemove(PENDING_KEY); return false; }
+  } else window.location.assign(url.toString());
   return true;
 }
 
@@ -183,28 +189,32 @@ export async function completeSignIn(): Promise<SignInResult> {
   }
   window.history.replaceState(null, '', `${window.location.pathname}${pending?.route ?? ''}`);
 
-  if (error) return error === 'access_denied' ? 'denied' : 'failed';
   // No pending sign-in, or not ours: never exchange a code this tab did not ask for.
   if (!pending || params.get('state') !== pending.state) return 'failed';
+  if (error) return error === 'access_denied' ? 'denied' : 'failed';
 
+  const generation = credentialGeneration;
+  const controller = new AbortController();
+  const session = sessionSignal();
+  const cancel = () => controller.abort();
+  session.addEventListener('abort', cancel, { once: true });
+  const timeout = setTimeout(() => controller.abort(), OAUTH_TIMEOUT_MS);
   try {
-    const response = await tokenRequest({
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
+    const { response, body } = await tokenRequest(new URLSearchParams({
         client_id: OAUTH_CLIENT_ID,
         grant_type: 'authorization_code',
         code: code!,
         code_verifier: pending.verifier,
         redirect_uri: pending.redirectUri,
-      }).toString(),
-    });
-    const body = response.body;
-    if (!response.ok || !body.access_token) return 'failed';
+      }), controller.signal);
+    if (controller.signal.aborted || generation !== credentialGeneration || !response.ok || !body.access_token) return 'failed';
     writeCredentials(fromResponse(body, null));
     return 'signed-in';
   } catch {
     return 'failed';
+  } finally {
+    clearTimeout(timeout);
+    session.removeEventListener('abort', cancel);
   }
 }
 
@@ -212,30 +222,42 @@ export async function completeSignIn(): Promise<SignInResult> {
 
 let renewing: Promise<OAuthCredentials | null> | null = null;
 
-async function renewNow(): Promise<OAuthCredentials | null> {
+async function renewNow(rejectedToken?: string): Promise<OAuthCredentials | null> {
   // Another tab may have renewed while this one waited for the lock.
-  const generation = credentialGeneration;
   const current = readCredentials();
   if (!current?.refreshToken) return current;
-  if (current.expiresAt - Date.now() > RENEW_MARGIN_MS) return current;
+  if (rejectedToken && current.accessToken !== rejectedToken && current.expiresAt - Date.now() > RENEW_MARGIN_MS) return current;
+  if (!rejectedToken && current.expiresAt - Date.now() > RENEW_MARGIN_MS) return current;
 
-  const response = await tokenRequest({
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: OAUTH_CLIENT_ID,
-      grant_type: 'refresh_token',
-      refresh_token: current.refreshToken,
-    }).toString(),
-  });
-  if (generation !== credentialGeneration) return null;
-  if (response.status === 400 || response.status === 401) {
-    // The refresh token was revoked or has expired: signing in again is the only way.
-    writeCredentials(null);
-    return null;
+  const generation = credentialGeneration;
+  const controller = new AbortController();
+  const session = sessionSignal();
+  const cancel = () => controller.abort();
+  session.addEventListener('abort', cancel, { once: true });
+  const timeout = setTimeout(() => controller.abort(), OAUTH_TIMEOUT_MS);
+  let next: OAuthCredentials;
+  try {
+    const { response, body } = await tokenRequest(new URLSearchParams({ client_id: OAUTH_CLIENT_ID, grant_type: 'refresh_token', refresh_token: current.refreshToken }), controller.signal);
+    if (controller.signal.aborted || generation !== credentialGeneration) return readCredentials();
+    if (!response.ok) {
+      // A different tab or a fresh sign-in may have replaced these credentials.
+      const latest = readCredentials();
+      if (latest?.refreshToken !== current.refreshToken) return latest;
+      if ((response.status === 400 || response.status === 401) && body.error === 'invalid_grant') {
+        writeCredentials(null);
+        return null;
+      }
+      throw new Error(`Token refresh failed: ${response.status}`);
+    }
+    if (!body.access_token || typeof body.access_token !== 'string') throw new Error('Unreadable token refresh response');
+    // Never resurrect a session disconnected while the request was in flight.
+    const latest = readCredentials();
+    if (latest?.refreshToken !== current.refreshToken) return latest;
+    next = fromResponse(body, current);
+  } finally {
+    clearTimeout(timeout);
+    session.removeEventListener('abort', cancel);
   }
-  if (!response.ok) throw new Error(`Token refresh failed: ${response.status}`);
-  const next = fromResponse(response.body, current);
   writeCredentials(next);
   return next;
 }
@@ -247,23 +269,24 @@ async function renewNow(): Promise<OAuthCredentials | null> {
  * Todoist no longer accepts). Throws on a network failure, which the caller
  * treats like any other: offline, try again later.
  */
-export async function freshAccessToken(force = false): Promise<string | null> {
-  let credentials = readCredentials();
+export async function freshAccessToken(force = false, rejectedAccessToken?: string): Promise<string | null> {
+  const credentials = readCredentials();
   if (!credentials) return null;
-  if (force) {
-    credentials = { ...credentials, expiresAt: 0 };
-    writeCredentials(credentials);
-  }
-  if (credentials.expiresAt - Date.now() > RENEW_MARGIN_MS) return credentials.accessToken;
+  if (force && rejectedAccessToken && credentials.accessToken !== rejectedAccessToken && credentials.expiresAt - Date.now() > RENEW_MARGIN_MS) return credentials.accessToken;
+  if (!force && credentials.expiresAt - Date.now() > RENEW_MARGIN_MS) return credentials.accessToken;
   if (!credentials.refreshToken) return credentials.accessToken;
 
   if (!renewing) {
     const locks = (navigator as Navigator & { locks?: LockManager }).locks;
     /* Held across tabs: two tabs renewing at once would each spend the same
        rotating refresh token, and the second would be refused. */
+    const lockTimeout = new AbortController();
+    const timer = setTimeout(() => lockTimeout.abort(), 20_000);
+    const renew = () => renewNow(force ? (rejectedAccessToken ?? credentials.accessToken) : undefined);
     const run = locks
-      ? Promise.resolve(locks.request('tde-oauth-renew', () => renewNow())).then(value => value)
-      : renewNow();
+      ? (async () => await locks.request<Promise<OAuthCredentials | null>>('tde-oauth-renew', { signal: lockTimeout.signal }, renew))()
+      : typeof indexedDB !== 'undefined' ? leaseTurn('tde-oauth-renew', renew, lockTimeout.signal) : renew();
+    void run.finally(() => clearTimeout(timer)).catch(() => undefined);
     renewing = run.finally(() => { renewing = null; });
   }
   const renewed = await renewing;

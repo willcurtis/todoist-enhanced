@@ -1,10 +1,15 @@
+import { differenceInCalendarDays } from 'date-fns';
+import { TaskCommentBadge } from './TaskCommentBadge';
+import { tableRowColor } from '@/domain/table';
+import { TableContext } from './TableContext';
+import { TableCells } from './TableCells';
 import { useDraggable } from '@dnd-kit/core';
-import { Fragment, createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, createContext, useContext, memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from './Icon';
 import { ProgressRing } from './ProgressRing';
-import { ProjectIcon } from './ProjectIconPicker';
+import { ProjectIcon } from './ProjectIcon';
 import { readProjectIcon } from '@/domain/projectIcons';
-import { withoutChecklist } from '@/domain/checklist';
+import { checklistPreview } from '@/domain/checklist';
 import { useRowTarget } from './dnd/useRowTarget';
 import {
   GROUP_ATTR, RowListContext, SUBTASK_DRAG_PREFIX, TASK_DROP_EVENT, TASK_PLACE_EVENT, groupAnswers, useRowList,
@@ -12,12 +17,14 @@ import {
 } from './dnd/RowList';
 import { ROW_MOVE_EVENT, type RowMove } from '@/hooks/useKeyboard';
 import { TaskActions } from './TaskActions';
+import { useRowArmed } from '@/hooks/useRowArmed';
 import { DustActions, DustAge } from './DustRow';
 import { useT } from '@/hooks/useT';
 import { usePhoneBehaviour } from '@/hooks/useTouchLayout';
 import { useRowGesture } from '@/hooks/useRowGesture';
 import { useStore } from '@/store/store';
-import { displayTaskContent, isUncompletable, toDisplayPriority, type Item } from '@/domain/types';
+import { completionTick } from '@/store/tick';
+import { displayTaskContent, isUncompletable, toDisplayPriority, weekLabel, type Item, monthLabel } from '@/domain/types';
 import { effectiveEstimate, formatDuration } from '@/domain/estimates';
 import { dateTone, deadlineDate, dueDate, formatRelativeDay, formatTime, hasTime, isOverdue, isToday, overdueBy } from '@/domain/dates';
 import { markerStyle } from '@/domain/colors';
@@ -48,9 +55,23 @@ import type { DetailChip } from '@/domain/taskDetails';
  */
 export const COMPLETION_LINGER_MS = 420;
 
+/** How long a fold waits for another click before it is sent to Todoist. */
+const FOLD_SETTLE_MS = 400;
+
 const ShowSubtasks = createContext(true);
 
 export const SubtasksProvider = ShowSubtasks.Provider;
+
+/** A subtask listed on its own, away from its parent, says whose it is (#448). */
+/** The Matrix folds every task's subtasks until asked, on this page only: Todoist's own fold flag is left alone (#448). */
+const LocalFold = createContext(false);
+export const LocalFoldProvider = LocalFold.Provider;
+const ParentChip = createContext(false);
+
+export const ParentChipProvider = ParentChip.Provider;
+/** The cards the Matrix put in an urgent quadrant because of their deadline (#329). */
+const DeadlineUrgent = createContext<ReadonlySet<string> | null>(null);
+export const DeadlineUrgentProvider = DeadlineUrgent.Provider;
 
 interface TaskRowProps {
   item: Item;
@@ -72,13 +93,16 @@ interface TaskRowProps {
   lifted?: boolean;
 }
 
-export function TaskRow({
+function TaskRowView({
   item, childrenOf, onOpen, depth = 0, showProject = true, showSection = false, dust = false, dragHandleProps,
   nestable = false, dragRef, lifted = false,
 }: TaskRowProps) {
-  const { setRowRef, nestOver, landing, landingBefore } = useRowTarget(item.id, { nestable });
+  const table = useContext(TableContext);
+  const { setRowRef, nestOver, landing, landingBefore } = useRowTarget(item.id, { nestable, disabled: !!item.projection });
   const list = useRowList();
   const rowEl = useRef<HTMLDivElement | null>(null);
+  /* Shown under the pointer only, so drawn the first time it comes (#365). */
+  const handleArmed = useRowArmed(rowEl, lifted);
 
   /* ⌘↑ / ⌘↓ from the keyboard: this task takes the place of the one above or
      below it — among the list's tasks, or among its parent's subtasks — the
@@ -147,25 +171,62 @@ export function TaskRow({
     return () => node.removeEventListener(ROW_MOVE_EVENT, onMove);
   }, [item.id, item.parent_id, list, childrenOf]);
   const { t, locale } = useT();
-  const snapshot = useStore((s) => s.snapshot);
+  /* Narrow reads: a row follows its own project, parent, section and the tag
+     colours, so a change elsewhere in the account leaves it alone (#364). */
+  const project = useStore((s) => s.snapshot.projects[item.project_id]);
+  const parent = useStore((s) => (item.parent_id ? s.snapshot.items[item.parent_id] : undefined));
+  const section = useStore((s) => ((showSection || showProject) && item.section_id ? s.snapshot.sections[item.section_id] : undefined));
+  const labels = useStore((s) => s.snapshot.labels);
   const hour12 = useStore((s) => s.prefs.hour12);
   const toggleTask = useStore((s) => s.toggleTask);
   const keepInSomeday = useStore((s) => s.keepInSomeday);
   const picked = useStore((s) => s.selection.includes(item.id));
   const toggleSelection = useStore((s) => s.toggleSelection);
-  const selectionAnchor = useStore((s) => s.selectionAnchor);
   const setSelectionAnchor = useStore((s) => s.setSelectionAnchor);
   const selectRange = useStore((s) => s.selectRange);
-  const showSubtasks = useContext(ShowSubtasks);
+  const showSubtasks = useContext(ShowSubtasks) && !item.projection;
+  const showParentChip = useContext(ParentChip) && depth === 0;
+  const deadlineDrivesUrgency = Boolean(useContext(DeadlineUrgent)?.has(item.id));
   const fields = useStore((s) => s.prefs.taskFields);
   const detailOrder = useStore((s) => s.prefs.detailOrder);
 
   const phone = usePhoneBehaviour();
   /* The two gestures a phone has in place of a pointer hovering over the row:
      pull it aside for its buttons, hold it down for their names. */
-  const gesture = useRowGesture(phone);
+  const gesture = useRowGesture(phone && !item.projection);
 
-  const [expanded, setExpanded] = useState(true);
+  /* Whether the subtasks are folded is Todoist's own flag on the task, so it
+     survives a reload and reads the same in the official app (#238). A synced
+     task carries `is_collapsed`; one read through the REST API, `collapsed`. */
+  const updateTask = useStore((s) => s.updateTask);
+  const storedFold = Boolean(item.is_collapsed ?? item.collapsed);
+  /* A click folds at once, and only the last of a quick run of clicks is sent:
+     each answer from Todoist carries the task as that one command left it, so
+     answers to earlier clicks used to land after a later one and fold the
+     row back and forth. */
+  const [wantedFold, setWantedFold] = useState<boolean | null>(null);
+  const foldTimer = useRef<{ timer: ReturnType<typeof setTimeout>; send: () => void } | null>(null);
+  const storedFoldRef = useRef(storedFold);
+  storedFoldRef.current = storedFold;
+  const localFold = useContext(LocalFold);
+  const [localFolded, setLocalFolded] = useState(true);
+  const expanded = localFold ? !localFolded : !(wantedFold ?? storedFold);
+  const toggleFold = () => {
+    if (localFold) { setLocalFolded((folded) => !folded); return; }
+    const next = expanded;
+    setWantedFold(next);
+    if (foldTimer.current) clearTimeout(foldTimer.current.timer);
+    const send = () => {
+      foldTimer.current = null;
+      const sent = next !== storedFoldRef.current ? updateTask(item.id, { is_collapsed: next }) : Promise.resolve();
+      void sent.finally(() => setWantedFold((wanted) => (wanted === next ? null : wanted)));
+    };
+    foldTimer.current = { timer: setTimeout(send, FOLD_SETTLE_MS), send };
+  };
+  /* A row that goes away mid-run (another page) still sends the last choice. */
+  useEffect(() => () => {
+    if (foldTimer.current) { clearTimeout(foldTimer.current.timer); foldTimer.current.send(); }
+  }, []);
   /** Ticked here, not yet ticked at Todoist: the pause between the two. */
   const [settling, setSettling] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -176,8 +237,10 @@ export function TaskRow({
      completing direction waits. A second click while it is waiting is ignored
      rather than queueing a second toggle that would undo the first. */
   const complete = () => {
+    if (item.projection) return;
     if (item.checked) { void toggleTask(item.id); return; }
     if (settling) return;
+    completionTick(item);
     setSettling(true);
     /* A row that is still there afterwards — a habit that stays in today's
        list, a repeating task in a project — is not "settling" any more, or it
@@ -188,17 +251,21 @@ export function TaskRow({
   const uncompletable = isUncompletable(item);
   const children = childrenOf(item.id);
   const openChildren = children.filter((c) => !c.checked);
-  const doneChildren = children.length - openChildren.length;
+  const countableChildren = children.filter((c) => !isUncompletable(c));
+  const doneChildren = countableChildren.filter((c) => c.checked).length;
 
   const { minutes, computed } = effectiveEstimate(item, childrenOf);
   const priority = toDisplayPriority(item.priority);
   const due = dueDate(item);
   const deadline = deadlineDate(item);
   const late = isOverdue(item);
-  const project = snapshot.projects[item.project_id];
+  const projectVisible = showProject && !(depth > 0 && parent?.project_id === item.project_id);
+  /* A table's columns may sit on either side of the title: those before it come ahead of the checkbox. */
+  const titleAt = table ? Math.max(0, table.columns.indexOf('title')) : 0;
+  const columnsBefore = table ? table.columns.slice(0, titleAt) : [];
+  const columnsAfter = table ? table.columns.slice(titleAt + 1) : [];
   const projectIcon = project ? readProjectIcon(project.description) : null;
-  const preview = useMemo(() => withoutChecklist(item.description), [item.description]);
-  const section = showSection && item.section_id ? snapshot.sections[item.section_id] : undefined;
+  const preview = useMemo(() => checklistPreview(item.description), [item.description]);
 
   /**
    * The DOM is the final truth about range order.
@@ -213,6 +280,9 @@ export function TaskRow({
       .map((row) => row.dataset.taskId)
       .filter((id): id is string => Boolean(id));
     const ids = [...new Set(visible)];
+    /* Read when the range is made: a subscription redrew every row of the
+       page each time a click moved the anchor (#367). */
+    const { selectionAnchor } = useStore.getState();
     const from = selectionAnchor ? ids.indexOf(selectionAnchor) : -1;
     const to = ids.indexOf(item.id);
     if (from < 0 || to < 0) {
@@ -228,18 +298,29 @@ export function TaskRow({
   };
 
   // Estimate labels are shown as a duration, never as an ordinary tag.
-  const visibleLabels = item.labels.filter((l) => !l.toLowerCase().startsWith('est-'));
+  /* A task committed to the week or the month with no day is shown by that, as a
+     date would be, not by the tag that carries it. */
+  const horizon = item.due ? null : item.labels.some((l) => l.toLowerCase() === weekLabel().toLowerCase())
+    ? 'review.to.anytime' as const
+    : item.labels.some((l) => l.toLowerCase() === monthLabel().toLowerCase()) ? 'review.to.month' as const : null;
+  const visibleLabels = item.labels.filter((l) => !l.toLowerCase().startsWith('est-')
+    && !(horizon && [weekLabel().toLowerCase(), monthLabel().toLowerCase()].includes(l.toLowerCase())));
 
   /* A tag carries a colour in Todoist, so it carries it here too. The task
      stores names, and the colour lives on the label, which is the lookup. */
   const labelColours = useMemo(() => {
     const byName = new Map<string, string>();
-    for (const label of Object.values(snapshot.labels)) byName.set(label.name, label.color);
+    for (const label of Object.values(labels)) byName.set(label.name, label.color);
     return byName;
-  }, [snapshot.labels]);
+  }, [labels]);
+
+  const lateDays = late ? overdueBy(item) : 0;
+  const lateness = lateDays >= 2 ? lateLabel(lateDays, t) : null;
+  const deadlineLate = deadline ? Math.max(0, differenceInCalendarDays(new Date(), deadline)) : 0;
 
   /* Each chip under the title, keyed so the row can draw them in any order. */
   const chips: Record<DetailChip, React.ReactNode> = {
+    comments: <TaskCommentBadge key="comments" id={item.id} onOpen={onOpen} />,
     /* On a phone the pill leaves the title line, where it would push the title
        onto a second line, and stands first here (#155). */
     date: (
@@ -247,13 +328,18 @@ export function TaskRow({
         {due && (
           <span className={late ? 'late' : `at tone-${dateTone(item) ?? 'later'}`}>
             {!late && <Icon name="calendar" />}
-            {formatRelativeDay(due, locale)}
-            {hasTime(item.due) && ` ${formatTime(due, locale, hour12)}`}
-            {/* How many days late is said in words for whoever cannot see the
-                colour, not drawn on the chip (#175). */}
-            {late && overdueBy(item) > 0 && (
-              <span className="sr">{`, ${t('task.overdueBy', { count: overdueBy(item) })}`}</span>
-            )}
+            {/* Two days late or more, the chip says how late rather than when
+                (#347): the exact date stays in the tooltip and the task panel. */}
+            {lateness ? <span title={formatRelativeDay(due, locale)}>{lateness}</span> : <>
+              {formatRelativeDay(due, locale)}
+              {hasTime(item.due) && ` ${formatTime(due, locale, hour12)}`}
+            </>}
+          </span>
+        )}
+        {horizon && (
+          <span className="at tone-later">
+            <Icon name="calendar" />
+            {t(horizon)}
           </span>
         )}
         {item.due?.is_recurring && (
@@ -274,17 +360,24 @@ export function TaskRow({
       </span>
     ),
     deadline: deadline && (
-      <span className="deadline" key="deadline">
+      <span
+        className={`deadline${deadlineDrivesUrgency ? ' drives-urgency' : ''}`}
+        key="deadline"
+        title={deadlineDrivesUrgency ? t('matrix.urgentByDeadline') : undefined}
+      >
         <Icon name="deadline" />
-        {formatRelativeDay(deadline, locale)}
+        {/* Past, a deadline reads like a late date: "Yesterday", then "3d late" (#451). */}
+        {deadlineLate >= 2
+          ? <span title={formatRelativeDay(deadline, locale)}>{lateLabel(deadlineLate, t)}</span>
+          : formatRelativeDay(deadline, locale)}
       </span>
     ),
-    project: showProject && project && (
-      <span className="proj" key="project" style={markerStyle(project.color)}>
+    project: projectVisible && project && (
+      <span className="proj" key="project" style={markerStyle(project.color)} title={section ? `${project.name} / ${section.name}` : project.name}>
         {project.inbox_project
           ? <Icon name="inbox" size="sm" />
           : projectIcon ? <ProjectIcon iconId={projectIcon} size="sm" /> : '#'}
-        {project.name}
+        <span className="project-section-name">{project.name}{section ? ` / ${section.name}` : ''}</span>
       </span>
     ),
     labels: (
@@ -307,23 +400,28 @@ export function TaskRow({
         key="subtasks"
         className="subprog foldable"
         aria-expanded={expanded}
-        aria-label={t('detail.subtasks')}
-        title={t('detail.subtasks')}
+        aria-label={t(expanded ? 'task.foldSubtasks' : 'task.unfoldSubtasks')}
+        title={t(expanded ? 'task.foldSubtasks' : 'task.unfoldSubtasks')}
         onClick={(e) => {
           e.stopPropagation();
-          setExpanded((v) => !v);
+          toggleFold();
         }}
         onKeyDown={(e) => e.stopPropagation()}
       >
-        <ProgressRing done={doneChildren} total={children.length} />
-        {t('task.subtaskProgress', { done: doneChildren, total: children.length })}
+        {countableChildren.length > 0 && <>
+          <ProgressRing done={doneChildren} total={countableChildren.length} />
+          {t('task.subtaskProgress', { done: doneChildren, total: countableChildren.length })}
+        </>}
+        <Icon name="caret" size="sm" className="subprog-chev" />
       </button>
-    ) : (
+    ) : countableChildren.length > 0 ? (
       <span className="subprog" key="subtasks">
-        <ProgressRing done={doneChildren} total={children.length} />
-        {t('task.subtaskProgress', { done: doneChildren, total: children.length })}
+        {countableChildren.length > 0 && <>
+          <ProgressRing done={doneChildren} total={countableChildren.length} />
+          {t('task.subtaskProgress', { done: doneChildren, total: countableChildren.length })}
+        </>}
       </span>
-    )
+    ) : null
   ) : null;
 
   return (
@@ -332,10 +430,11 @@ export function TaskRow({
         ref={(node) => { rowEl.current = node; setRowRef(node); dragRef?.(node); }}
         className={`task${item.checked || settling ? ' done' : ''}${settling ? ' settling' : ''}${picked ? ' picked' : ''}${nestOver ? ' nesttarget' : ''}${landing ? ` landing${landingBefore ? ' landing-before' : ''}` : ''}${lifted ? ' dragging' : ''}${gesture.className}`}
         role="button"
-        tabIndex={-1}
+        tabIndex={item.projection ? 0 : -1}
         /* The row the keyboard is on is the row that has focus, so the walk
            needs nothing but a way to recognise a task row in the document. */
-        data-task-id={item.id}
+        data-task-id={item.projection ? undefined : item.id}
+        data-projection-id={item.projection ? item.id : undefined}
         /* Shift+K keeps it, and only a row in that group answers. */
         data-dust={dust ? '' : undefined}
         {...gesture.handlers}
@@ -348,8 +447,11 @@ export function TaskRow({
         data-tour-extend={
           showSubtasks && expanded && openChildren.length > 0 ? 'siblings' : undefined
         }
+        data-uncompletable={uncompletable ? '' : undefined}
+        data-table-colored={table && tableRowColor(item, table.coloration, project?.color) ? '' : undefined}
         data-depth={depth > 0 ? depth : undefined}
         style={{
+          ...(table ? { '--table-row-color': tableRowColor(item, table.coloration, project?.color) } as React.CSSProperties : {}),
           ...(depth > 0 ? ({ '--depth': depth } as React.CSSProperties) : {}),
           ...gesture.style,
         }}
@@ -364,6 +466,7 @@ export function TaskRow({
           /* A link in the title or the description is followed, in a new
              tab; it does not also open the task (#101). */
           if ((e.target as Element).closest('a[href]')) return;
+          if (item.projection) { onOpen(item.projection.sourceId); return; }
           if (e.shiftKey) {
             e.preventDefault();
             e.currentTarget.focus({ preventScroll: true });
@@ -388,6 +491,9 @@ export function TaskRow({
              of its options — is that control's own press, not a request to
              open the task. */
           if (e.target !== e.currentTarget) return;
+          if (item.projection && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault(); onOpen(item.projection.sourceId); return;
+          }
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             if (e.shiftKey) { pickRange(e.metaKey || e.ctrlKey); return; }
@@ -399,22 +505,21 @@ export function TaskRow({
       >
         {dragHandleProps && (
           <span className="drag" title={t('task.drag')} {...dragHandleProps}>
-            <Icon name="drag" />
+            {handleArmed && <Icon name="drag" />}
           </span>
         )}
 
-        {uncompletable ? (
-          /* Todoist gives a "* " task no checkbox at all, so this one does
-             not click, focus, or announce itself as one — it only holds the
-             row's alignment. */
-          <span className={`check p${priority} nocheck`} aria-hidden="true" />
+        {table && columnsBefore.length > 0 && <TableCells item={item} hideProject={!projectVisible} columns={columnsBefore} childrenOf={childrenOf} />}
+
+        {uncompletable ? null : item.projection ? (
+          <span className={`check forecast-check p${fields.priority ? priority : 4}`} role="checkbox" aria-checked="false" aria-disabled="true" aria-label={t('upcoming.projected')} onClick={(e) => e.stopPropagation()} />
         ) : (
           <span
             className={`check p${fields.priority ? priority : 4}`}
             role="checkbox"
             aria-checked={item.checked || settling}
             aria-label={t('task.complete')}
-            tabIndex={-1}
+            tabIndex={item.projection ? 0 : -1}
             onClick={(e) => {
               e.stopPropagation();
               complete();
@@ -433,21 +538,35 @@ export function TaskRow({
 
         <span className="tmain">
           {/* Formatted as Todoist formats a title: a link is a link. */}
-          <span
-            className="ttitle"
-            dangerouslySetInnerHTML={{ __html: renderTitle(displayTaskContent(item)) }}
-          />
+          <span className="trow-title">
+            <span
+              className="ttitle"
+              dangerouslySetInnerHTML={{ __html: renderTitle(displayTaskContent(item)) }}
+            />
+          </span>
 
-          {preview && fields.description && (
+          {!table && preview && fields.description && (
             /* The row shows the formatted line, not the Markdown syntax, and
-               never a checklist line: its boxes are in the task, not here (#157). */
+               never a checklist line: its boxes are in the task, only the items still
+               to do follow the text (#157, #393). */
             <span
               className="tdesc"
               dangerouslySetInnerHTML={{ __html: renderInlineMarkdown(preview) }}
             />
           )}
 
-          <span className="meta">
+          {(table || showParentChip) && parent && (
+            /* Todoist marks a subtask in its table; here the mark also says whose it is, and opens it. */
+            <button type="button" className="parentchip" title={t('detail.subtaskOf') + ' ' + parent.content}
+              onClick={(e) => { e.stopPropagation(); onOpen(parent.id); }}
+              onKeyDown={(e) => e.stopPropagation()}>
+              <Icon name="subtask" size="sm" />
+              <span className="parentchip-name">{displayTaskContent(parent)}</span>
+            </button>
+          )}
+          {table && subtaskPill}
+          {table && <span className="meta"><TaskCommentBadge id={item.id} onOpen={onOpen} /></span>}
+          {!table && <span className="meta">
             {/* The chips in the user's order (Display → Show on each task). The
                 sub-task pill is not one of them: it follows the deadline. */}
             {detailOrder.flatMap((chip) => [
@@ -457,7 +576,7 @@ export function TaskRow({
 
             {dust && <DustAge item={item} />}
 
-            {section && (
+            {section && !showProject && (
               <span className="sect">
                 <Icon name="section" size="sm" />
                 {section.name}
@@ -465,20 +584,21 @@ export function TaskRow({
             )}
 
             {dust && <DustActions item={item} />}
-          </span>
+          </span>}
         </span>
 
-        <span className="trow-end">
+        {table && <TableCells item={item} hideProject={!projectVisible} columns={columnsAfter} childrenOf={childrenOf} />}
+        {!item.projection && <span className="trow-end">
           <TaskActions
             item={item}
             childrenOf={childrenOf}
             onOpen={onOpen}
             onKeep={dust ? () => keepInSomeday(item.id) : undefined}
           />
-        </span>
+        </span>}
       </div>
 
-      {showSubtasks && expanded && <RowListContext.Provider value={{ order: 'project', ids: openChildren.map((child) => child.id), viewKey: list?.viewKey }}>
+      {showSubtasks && expanded && !item.projection && <RowListContext.Provider value={{ order: 'project', ids: openChildren.map((child) => child.id), viewKey: list?.viewKey }}>
         {openChildren.map((child) => (
           <SubtaskRow
             key={child.id}
@@ -493,6 +613,37 @@ export function TaskRow({
     </>
   );
 }
+
+/** True when the task and everything under it, as `before` and `after` list it, is the same set of tasks. */
+function sameTree(id: string, before: (id: string) => Item[], after: (id: string) => Item[]): boolean {
+  const a = before(id);
+  const b = after(id);
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  return a.every((child, at) => child === b[at] && sameTree(child.id, before, after));
+}
+
+/**
+ * A row redraws when its own task, the tasks under it, its siblings or what it
+ * was handed change, not when the page around it does (#364). The function that
+ * lists children is new with every change to the account, so it is compared by
+ * what it answers for this row rather than by identity.
+ */
+export function sameRow(before: TaskRowProps, after: TaskRowProps): boolean {
+  for (const key of Object.keys(after) as (keyof TaskRowProps)[]) {
+    if (key !== 'childrenOf' && before[key] !== after[key]) return false;
+  }
+  if (Object.keys(before).length !== Object.keys(after).length) return false;
+  if (before.childrenOf === after.childrenOf) return true;
+  const parent = after.item.parent_id;
+  const siblings = (parent ? before.childrenOf(parent) : []);
+  const siblingsNow = (parent ? after.childrenOf(parent) : []);
+  return sameTree(after.item.id, before.childrenOf, after.childrenOf)
+    && siblings.length === siblingsNow.length
+    && siblings.every((sibling, at) => sibling === siblingsNow[at]);
+}
+
+export const TaskRow = memo(TaskRowView, sameRow);
 
 export { SUBTASK_DRAG_PREFIX };
 
@@ -510,12 +661,19 @@ function SubtaskRow(props: TaskRowProps) {
   const { setNodeRef, attributes, listeners, isDragging } = useDraggable({
     id: `${SUBTASK_DRAG_PREFIX}${props.item.id}`,
   });
+  /* Stable, as in DraggableTask: new handlers on every render would redraw the subtask each time (#364). */
+  const handleProps = useMemo(() => ({ ...attributes, ...listeners }), [attributes, listeners]);
   return (
     <TaskRow
       {...props}
-      dragHandleProps={{ ...attributes, ...listeners }}
+      dragHandleProps={handleProps}
       dragRef={setNodeRef}
       lifted={isDragging}
     />
   );
+}
+
+/** "2d late", in days only: one unit reads at a glance which task is later (#347). */
+function lateLabel(days: number, t: ReturnType<typeof useT>['t']): string {
+  return t('task.lateDays', { count: days });
 }

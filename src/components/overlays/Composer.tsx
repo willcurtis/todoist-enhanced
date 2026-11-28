@@ -1,22 +1,32 @@
+import { useDataSnapshot } from '@/hooks/useDataSnapshot';
+import { usePhone } from '@/hooks/usePhone';
+import { useKeyboardInset } from '@/hooks/useKeyboardInset';
+import { uploadAttachment } from '@/api/uploads';
+import type { NoteAttachment } from '@/domain/types';
+import { AssigneeField } from '../AssigneeField';
+import { canAssign } from '@/domain/assignees';
+import { assignees } from '@/domain/sharing';
 import { DescriptionEditor } from '../Checklist';
 import { useCreateTag } from '@/hooks/useCreateTag';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Overlay } from './Overlay';
 import { useConfirm } from './Confirm';
 import { Icon } from '../Icon';
 import { EstimateField } from '../EstimateField';
 import { PlacementField } from '../PlacementField';
 import { Select } from '../Select';
-import { ProjectSheet } from './ProjectSheet';
+import { ProjectSheet, type ProjectSheetTarget } from './ProjectSheet';
 import { DateField } from '../DateField';
 import { TaskNameField } from '../TaskNameField';
 import { useT } from '@/hooks/useT';
 import { useStore } from '@/store/store';
 import { formatDuration } from '@/domain/estimates';
 import { markerStyle } from '@/domain/colors';
-import { toTodoistPriority, type DisplayPriority } from '@/domain/types';
+import { toTodoistPriority, weekLabel, withoutHorizons, type DisplayPriority, monthLabel } from '@/domain/types';
+import { toApiDate } from '@/domain/dates';
+import { taskShortcuts } from '../DatePicker';
 import {
-  parseShorthand, splitTrailingEstimate, type HighlightKind, type Shorthand, type TextRange,
+  parseShorthand, type HighlightKind, type Shorthand, type TextRange,
 } from '@/domain/shorthand';
 import { matchesSearch } from '@/domain/search';
 import { byLabelOrder } from '@/domain/orderKey';
@@ -30,10 +40,14 @@ interface ComposerProps {
   defaultSectionId?: string;
   /** Pre-filled date when the task is added from a dated section. */
   defaultDate?: string;
+  defaultMinutes?: number;
   /** Pre-filled tags, for a page that is one tag. */
   defaultLabels?: string[];
   defaultPriority?: DisplayPriority;
+  defaultResponsibleUid?: string | null;
 }
+
+const allTagsHas = (tags: string[], name: string): boolean => tags.some((tag) => tag.toLowerCase() === name.toLowerCase());
 
 /**
  * Adding a task.
@@ -43,13 +57,16 @@ interface ComposerProps {
  * priority, tags and the estimate all sit on the row below.
  */
 export function Composer({
-  open, onClose, defaultProjectId, defaultSectionId, defaultDate, defaultLabels, defaultPriority,
+  open, onClose, defaultProjectId, defaultSectionId, defaultDate, defaultMinutes, defaultLabels, defaultPriority, defaultResponsibleUid,
 }: ComposerProps) {
-  const { t } = useT();
-  const snapshot = useStore((s) => s.snapshot);
-  const createTask = useStore((s) => s.createTask);
+  const { t, locale } = useT();
+  const snapshot = useDataSnapshot();
+  const createTaskId = useStore((s) => s.createTaskId);
+  const addComment = useStore((s) => s.addComment);
   const createTasks = useStore((s) => s.createTasks);
   const confirm = useConfirm();
+  const phone = usePhone();
+  useKeyboardInset(open && phone);
   const naturalDates = useStore((s) => s.prefs.naturalDates);
   const dateFormat = useStore((s) => s.prefs.dateFormat);
 
@@ -59,8 +76,27 @@ export function Composer({
     || '';
 
   const [name, setName] = useState('');
+  const [files, setFiles] = useState<Array<{ id: string; file: File; preview: string }>>([]);
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  const uploaded = useRef(new Map<string, NoteAttachment>());
+  const sent = useRef(new Set<string>());
+  const [createdTaskId, setCreatedTaskId] = useState<string | null>(null);
+  const createdId = useRef<string | null>(null);
+  const resetFiles = () => {
+    for (const entry of filesRef.current) URL.revokeObjectURL(entry.preview);
+    filesRef.current = [];
+    setFiles([]);
+    uploaded.current.clear();
+    sent.current.clear();
+    createdId.current = null;
+    setCreatedTaskId(null);
+  };
+  useEffect(() => () => { for (const entry of filesRef.current) URL.revokeObjectURL(entry.preview); }, []);
+
   const [description, setDescription] = useState('');
   const [projectId, setProjectId] = useState('');
+  const [responsibleUid, setResponsibleUid] = useState<string | null>(null);
   const [sectionId, setSectionId] = useState('');
   const [priority, setPriority] = useState<DisplayPriority>(4);
   const [date, setDate] = useState('');
@@ -88,42 +124,72 @@ export function Composer({
   }, [tagsOpen]);
   /** The project sheet, opened from the project chip's "New project…". */
   const [newProject, setNewProject] = useState(false);
+  // A store refresh must not look like reopening the sheet and erase its draft.
+  const newProjectTarget = useMemo<ProjectSheetTarget>(() => newProject ? {
+    mode: 'create', workspaceId: null,
+    onCreated: (id) => { setProjectId(id); setSectionId(''); },
+  } : null, [newProject]);
   const [tagQuery, setTagQuery] = useState('');
+  const [activeTag, setActiveTag] = useState(-1);
   const newTag = useCreateTag(tagQuery);
   const [subtasks, setSubtasks] = useState<string[]>([]);
   const [subtaskDraft, setSubtaskDraft] = useState('');
+  /** What each subtask line has turned down, by line; and the line being typed. */
+  const [subtaskRefusals, setSubtaskRefusals] = useState<Record<number, TextRange[]>>({});
+  const [draftRefusals, setDraftRefusals] = useState<TextRange[]>([]);
+  /** A line leaves: the ones after it move up, and so do what they turned down. */
+  const forgetRefusals = (index: number) => setSubtaskRefusals((prev) => Object.fromEntries(
+    Object.entries(prev).filter(([key]) => Number(key) !== index)
+      .map(([key, value]) => [Number(key) > index ? Number(key) - 1 : Number(key), value])));
   /** The readings of the name that have been turned down, by position in it. */
   const [refusals, setRefusals] = useState<TextRange[]>([]);
 
   useEffect(() => {
     if (!open) return;
+    resetFiles();
+    setResponsibleUid(defaultResponsibleUid ?? null);
     setName('');
     setDescription('');
     setPriority(4);
     setLabels(defaultLabels ?? []);
     setPriority(defaultPriority ?? 4);
-    setMinutes(null);
+    setMinutes(defaultMinutes ?? null);
     setTagsOpen(false);
     setTagQuery('');
     setSubtasks([]);
     setSubtaskDraft('');
+    setSubtaskRefusals({});
+    setDraftRefusals([]);
     setRefusals([]);
-    setProjectId(defaultProjectId || inboxId);
+    setProjectId(defaultProjectId && snapshot.projects[defaultProjectId] && !snapshot.projects[defaultProjectId].is_deleted ? defaultProjectId : inboxId);
     setSectionId(defaultSectionId ?? '');
     setDate(defaultDate ?? '');
     setRecurrence(null);
     setDeadline('');
     /* eslint-disable-next-line react-hooks/exhaustive-deps -- the array is
        built fresh by the caller on every render; its contents are the dep. */
-  }, [open, defaultProjectId, defaultSectionId, defaultDate, defaultPriority, defaultLabels?.join('\u0000'),
-    inboxId]);
+  }, [open, defaultProjectId, defaultSectionId, defaultDate, defaultMinutes, defaultPriority, defaultLabels?.join('\u0000'),
+    inboxId, defaultResponsibleUid]);
+
+  useEffect(() => {
+    if (!open || !projectId || !responsibleUid || canAssign(snapshot, projectId, responsibleUid)) return;
+    setResponsibleUid(null);
+    useStore.getState().toast(t('assignee.cleared'));
+  }, [open, projectId, responsibleUid, snapshot, t]);
 
   const tags = Object.values(snapshot.labels)
     .filter((l) => !l.is_deleted && !l.name.startsWith('est-'))
     .sort(byLabelOrder);
   const filteredTags = tags.filter((label) => matchesSearch(label.name, tagQuery));
 
-  const parsed = parseShorthand(name, snapshot, naturalDates, refusals, dateFormat);
+  /* Who `+name` can give the task to: the people of the project the name has
+     settled on, or of the one chosen so far. Nobody in the Inbox or in a
+     project that is not shared, where `+` stays a plain character. */
+  const peopleOf = (named: string | null) => {
+    const target = named || projectId || inboxId;
+    return target && snapshot.projects[target]?.can_assign_tasks !== false ? assignees(snapshot, target) : [];
+  };
+  const parsed = parseShorthand(name, snapshot, naturalDates, refusals, dateFormat, peopleOf, defaultDate, locale);
 
   /*
    * The task's tags: the ones picked by hand, and the ones the name says right
@@ -136,6 +202,10 @@ export function Composer({
    * instead, so only the word as it stands is a tag.
    */
   const sameTag = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  /* No day, but a horizon picked: the date chip says so in words. */
+  const horizonText = date || recurrence ? null
+    : allTagsHas(labels, weekLabel()) ? t('review.to.anytime')
+    : allTagsHas(labels, monthLabel()) ? t('review.to.month') : null;
   const allTags = parsed.labels.reduce(
     (tags, read) => (tags.some((tag) => sameTag(tag, read)) ? tags : [...tags, read]),
     labels,
@@ -164,7 +234,7 @@ export function Composer({
   /* The default the project field falls back to, which is where a refused
      `#project` leaves it: the composer was opened on somewhere, and "nowhere"
      is not a project a task can be created in. */
-  const fallbackProject = defaultProjectId || inboxId;
+  const fallbackProject = defaultProjectId && snapshot.projects[defaultProjectId] && !snapshot.projects[defaultProjectId].is_deleted ? defaultProjectId : inboxId;
 
   /**
    * A reading turned down takes its value back out of the field it filled.
@@ -178,6 +248,7 @@ export function Composer({
     if (reading === 'recurrence') setRecurrence(null);
     if (reading === 'priority') setPriority(4);
     if (reading === 'duration') setMinutes(null);
+    if (reading === 'assignee') setResponsibleUid(defaultResponsibleUid ?? null);
     if (reading === 'project') { setProjectId(fallbackProject); setSectionId(''); }
     /* A tag read from the name needs nothing here: it is read again from the
        name every time, so refusing it is enough to take it off. */
@@ -196,7 +267,7 @@ export function Composer({
    * afterwards stays changed until the name says something new.
    */
   const { date: readDate, projectId: readProject, sectionId: readSection,
-    priority: readPriority, minutes: readMinutes, recurrence: readRepeat } = parsed;
+    priority: readPriority, minutes: readMinutes, recurrence: readRepeat, assigneeId: readAssignee } = parsed;
 
   /*
    * Each of these also watches `refusals`, whose identity changes only when a
@@ -247,6 +318,15 @@ export function Composer({
     if (readProject) setSectionId(readSection ?? '');
   }, [readProject, readSection, refusals]);
   useEffect(() => { if (readPriority) setPriority(readPriority); }, [readPriority, refusals]);
+  /* The person follows the name the same way, and lets go of them when the
+     words are deleted — unless the chip was changed by hand since. */
+  const wasAssignee = useRef<string | null>(null);
+  useEffect(() => {
+    if (readAssignee) setResponsibleUid(readAssignee);
+    else if (wasAssignee.current) setResponsibleUid((now) => (now === wasAssignee.current ? (defaultResponsibleUid ?? null) : now));
+    wasAssignee.current = readAssignee ?? null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the reading itself.
+  }, [readAssignee, refusals]);
   useEffect(() => {
     if (readMinutes !== null) setMinutes(readMinutes);
   }, [readMinutes, refusals]);
@@ -272,7 +352,31 @@ export function Composer({
     submitting.current = true;
     setSaving(true);
     try {
-      await create(content);
+      const attachments: Array<{ id: string; attachment: NoteAttachment }> = [];
+      for (const entry of filesRef.current) {
+        let attachment = uploaded.current.get(entry.id);
+        if (!attachment) {
+          attachment = await uploadAttachment(entry.file, useStore.getState().demo);
+          uploaded.current.set(entry.id, attachment);
+        }
+        attachments.push({ id: entry.id, attachment });
+      }
+      const id = createdId.current ?? await create(content);
+      if (!id) return;
+      createdId.current = id;
+      setCreatedTaskId(id);
+      for (const entry of attachments) {
+        if (sent.current.has(entry.id)) continue;
+        if (!await addComment(id, '', entry.attachment)) {
+          useStore.getState().toast(t('composer.attachmentRetry'));
+          return;
+        }
+        sent.current.add(entry.id);
+      }
+      resetFiles();
+      onClose();
+    } catch {
+      useStore.getState().toast(t(createdId.current ? 'composer.attachmentRetry' : 'comment.uploadFailed'));
     } finally {
       submitting.current = false;
       setSaving(false);
@@ -306,7 +410,7 @@ export function Composer({
     try {
       const inbox = snapshot.user?.inbox_project_id;
       await createTasks(lines.map((line) => {
-        const read = parseShorthand(line, snapshot, naturalDates, [], dateFormat);
+        const read = parseShorthand(line, snapshot, naturalDates, [], dateFormat, undefined, undefined, locale);
         return {
           content: read.content || line,
           project_id: read.projectId || inbox,
@@ -335,21 +439,34 @@ export function Composer({
     /* `||`, not `??`: an unset picker is an empty string, not null, and an
        empty string sent as project_id is what Todoist answers "invalid
        argument value" to — which is a task that never gets created. */
-    const targetProject = projectId || inboxId;
+    const targetProject = projectId && snapshot.projects[projectId] && !snapshot.projects[projectId].is_deleted ? projectId : inboxId;
     const dueDate = date;
     const repeat = recurrence;
     const pending = subtaskDraft.trim();
-    /* A subtask can end with its own estimate, read the way the name's is and
-       written the same way (#163). */
-    const allSubtasks = (pending ? [...subtasks, pending] : subtasks).map((line) => {
-      const { content: title, minutes: estimate } = splitTrailingEstimate(line);
-      return { content: title, ...(estimate === null ? {} : { estimateMinutes: estimate }) };
+    /* Each line is read as the task's own title is (#264): a date, a repeat,
+       `p1`, `@tag` and `(25)` apply to that subtask. A `#project` stays text:
+       a subtask lives in its parent's project. */
+    const lines = (pending ? [...subtasks, pending] : subtasks).map((line, index) => {
+      const turnedDown = index < subtasks.length ? subtaskRefusals[index] ?? [] : draftRefusals;
+      const first = parseShorthand(line, snapshot, naturalDates, turnedDown, dateFormat, undefined, undefined, locale);
+      const asText = first.ranges.filter((r) => r.kind === 'project').map(({ start, end }) => ({ start, end }));
+      const read = asText.length > 0
+        ? parseShorthand(line, snapshot, naturalDates, [...turnedDown, ...asText], dateFormat, undefined, undefined, locale) : first;
+      return {
+        content: read.content.trim() || line,
+        ...(read.priority ? { priority: toTodoistPriority(read.priority) } : {}),
+        ...(read.labels.length > 0 ? { labels: read.labels } : {}),
+        ...(read.minutes === null ? {} : { estimateMinutes: read.minutes }),
+        ...(read.recurrence
+          ? { due: { string: read.recurrence.string, lang: read.recurrence.lang, is_recurring: true } }
+          : read.date ? { due: { date: read.date, timezone: null, string: read.date, lang: 'en' as const, is_recurring: false } } : {}),
+      };
     });
-
-    await createTask({
+    const id = await createTaskId({
       content,
       description: description.trim() || undefined,
       project_id: targetProject,
+      responsible_uid: responsibleUid,
       section_id: sectionId || undefined,
       priority: toTodoistPriority(priority),
       labels: allLabels,
@@ -364,17 +481,57 @@ export function Composer({
           ? { date: dueDate, timezone: null, string: dueDate, lang: 'en', is_recurring: false }
           : undefined,
       deadline: deadline ? { date: deadline, lang: 'en' } : undefined,
-      subtasks: allSubtasks,
+      subtasks: lines,
     });
 
-    onClose();
+    return id;
   }
+
+  /* Where the task goes: a chip among the others on a wide screen, and on a phone
+     the left of the bar the send button sits on, as in the validated design (#294). */
+  const placement = (
+    <>
+      {/* One chip for both: a section is a place, not a setting applied
+              to the project chosen before it. The Inbox is a project like any
+              other, so this chip is never empty. */}
+          <PlacementField
+            variant="chip"
+            label={t('composer.project')}
+            value={{ projectId: projectId || inboxId, sectionId: sectionId || null }}
+            onNewProject={() => setNewProject(true)}
+            onChange={(place) => {
+              setProjectId(place.projectId);
+              setSectionId(place.sectionId ?? '');
+            }}
+          />
+          <AssigneeField projectId={projectId || inboxId} value={responsibleUid} onChange={setResponsibleUid} chip />
+    </>
+  );
+
+  const requestClose = async () => {
+    const initialProject = defaultProjectId && snapshot.projects[defaultProjectId] && !snapshot.projects[defaultProjectId].is_deleted ? defaultProjectId : inboxId;
+    const dirty = Boolean(name.trim() || description.trim() || files.length || subtasks.length || subtaskDraft.trim()
+      || date !== (defaultDate ?? '') || deadline || recurrence || minutes !== (defaultMinutes ?? null)
+      || priority !== (defaultPriority ?? 4) || projectId !== initialProject || sectionId !== (defaultSectionId ?? '')
+      || responsibleUid !== (defaultResponsibleUid ?? null)
+      || [...labels].sort().join('\u0000') !== [...(defaultLabels ?? [])].sort().join('\u0000'));
+    if (!dirty || await confirm({ title: t('composer.discardTitle'), body: t('composer.discardBody'), cancelLabel: t('composer.keepEditing'), confirmLabel: t('composer.discardConfirm'), destructive: true })) onClose();
+  };
 
   return (
     <>
-    <Overlay open={open} onClose={onClose} label={t('nav.addTask')} size="sm">
+    <Overlay open={open} onClose={saving ? () => {} : () => void requestClose()} label={t('nav.addTask')} size="sm">
       <div
         className="composerbox"
+        onPasteCapture={(event) => {
+          const images = [...event.clipboardData.items].filter((entry) => entry.kind === 'file' && entry.type.startsWith('image/'))
+            .map((entry) => entry.getAsFile()).filter((file): file is File => file !== null);
+          if (images.length === 0) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (submitting.current || createdId.current) return;
+          setFiles((previous) => [...previous, ...images.map((file) => ({ id: crypto.randomUUID(), file, preview: URL.createObjectURL(file) }))]);
+        }}
         /* Cmd+Enter saves, from any field in the sheet — Todoist's own key for
            it, and the one anybody writing in the description or filling in
            subtasks reaches for rather than aiming at the button. Plain Enter
@@ -388,11 +545,13 @@ export function Composer({
           void submit();
         }}
       >
+        <fieldset className="composer-fields" disabled={saving || Boolean(createdTaskId)}
+          {...({ inert: saving || createdTaskId ? '' : undefined } as object)}>
         <TaskNameField
           value={name}
           onChange={setName}
           onSubmit={() => void submit()}
-          onPasteList={(lines, keepAsText) => void pasteList(lines, keepAsText)}
+          onPasteList={files.length > 0 ? undefined : (lines, keepAsText) => void pasteList(lines, keepAsText)}
           placeholder={t('composer.namePlaceholder')}
           ariaLabel={t('composer.name')}
           /* A long title wraps and the field grows, as the task panel's does (#247).
@@ -401,6 +560,7 @@ export function Composer({
           autoFocus
           snapshot={snapshot}
           naturalDates={naturalDates}
+          peopleOf={peopleOf}
           refusals={refusals}
           onRefusals={(next, change) => {
             setRefusals(next);
@@ -429,24 +589,35 @@ export function Composer({
               the date's own place: a task cannot be both on Tuesday and every
               Monday. */}
           {/* The chip shows the rule when there is one, and opens the same
-              picker either way: Time and Repeat at its foot (#202), the cross
-              beside it to stop repeating. Picking a plain day replaces the
+              picker either way: Time and Repeat at its foot (#202), where the
+              repeat can also be removed. Picking a plain day replaces the
               rule — a new task has no series to keep. */}
           <DateField
             variant="chip"
             withTime
             value={date}
-            onChange={(next) => { setDate(next); setRecurrence(null); }}
+            onChange={(next) => { setDate(next); setRecurrence(null); if (next) setLabels(withoutHorizons); }}
             label={t('composer.date')}
+            placeholder={horizonText ?? undefined}
+            shortcuts={taskShortcuts(t, locale, {
+              day: (day) => { setDate(toApiDate(day)); setRecurrence(null); setLabels(withoutHorizons); },
+              today: () => { setDate(toApiDate(new Date())); setRecurrence(null); setLabels(withoutHorizons); },
+              anytime: () => { setDate(''); setRecurrence(null); setLabels((prev) => [...withoutHorizons(prev), weekLabel()]); },
+              month: () => { setDate(''); setRecurrence(null); setLabels((prev) => [...withoutHorizons(prev), monthLabel()]); },
+              someday: () => { setDate(''); setRecurrence(null); setLabels(withoutHorizons); },
+            })}
             recurrence={recurrence}
             onRecurrence={setRecurrence}
             onClearRecurrence={() => setRecurrence(null)}
+            showRecurrenceClear={false}
             duration={{ minutes, onChange: setMinutes }}
           />
 
           <DateField
             variant="chip"
             icon="deadline"
+            premiumDeadline
+            upgradeSource="composer-deadline"
             value={deadline}
             onChange={setDeadline}
             label={t('detail.deadline')}
@@ -493,7 +664,7 @@ export function Composer({
             className="fselect-face chipface unset"
             aria-expanded={tagsOpen}
             onClick={() => setTagsOpen((openNow) => {
-              if (!openNow) setTagQuery('');
+              if (!openNow) { setTagQuery(''); setActiveTag(-1); }
               return !openNow;
             })}
           >
@@ -526,24 +697,33 @@ export function Composer({
                   value={tagQuery}
                   placeholder={t('nav.search')}
                   aria-label={t('nav.search')}
-                  onChange={(event) => setTagQuery(event.target.value)}
+                  onChange={(event) => { setTagQuery(event.target.value); setActiveTag(-1); }}
                   onKeyDown={(event) => {
                     event.stopPropagation();
-                    if (event.key === 'Enter' && newTag.available) {
+                    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                      event.preventDefault();
+                      if (filteredTags.length) {
+                        const next = event.key === 'ArrowDown' ? (activeTag + 1) % filteredTags.length : activeTag <= 0 ? filteredTags.length - 1 : activeTag - 1;
+                        setActiveTag(next);
+                        tagPickerRef.current?.querySelectorAll('.checkrow')[next]?.scrollIntoView({ block: 'nearest' });
+                      }
+                    } else if (event.key === 'Enter' && activeTag >= 0 && filteredTags[activeTag]) {
+                      event.preventDefault(); toggleTag(filteredTags[activeTag].name);
+                    } else if (event.key === 'Enter' && newTag.available) {
                       event.preventDefault(); void createAndPickTag();
                     } else if (event.key === 'Enter' && filteredTags[0]) {
                       event.preventDefault();
                       toggleTag(filteredTags[0].name);
                     }
-                    if (event.key === 'Escape') setTagsOpen(false);
+                    if (event.key === 'Escape') { setTagsOpen(false); tagButtonRef.current?.focus(); }
                   }}
                 />
               </div>
               {newTag.available && <button className="opt" disabled={newTag.busy} onClick={() => void createAndPickTag()}><Icon name="plus" size="sm" />{t('estimates.createTag', { name: newTag.name })}</button>}
               {tags.length === 0 && <p className="menuhint">{t('labels.none')}</p>}
               {tags.length > 0 && filteredTags.length === 0 && <p className="menuhint">{t('search.noResults')}</p>}
-              {filteredTags.map((label) => (
-                <label className="checkrow" key={label.id}>
+              {filteredTags.map((label, index) => (
+                <label className={`checkrow${activeTag === index ? ' active' : ''}`} key={label.id}>
                   <input
                     type="checkbox"
                     checked={allTags.some((l) => sameTag(l, label.name))}
@@ -557,19 +737,7 @@ export function Composer({
           )}
           <EstimateChip minutes={minutes} onChange={setMinutes} />
 
-          {/* One chip for both: a section is a place, not a setting applied
-              to the project chosen before it. The Inbox is a project like any
-              other, so this chip is never empty. */}
-          <PlacementField
-            variant="chip"
-            label={t('composer.project')}
-            value={{ projectId: projectId || inboxId, sectionId: sectionId || null }}
-            onNewProject={() => setNewProject(true)}
-            onChange={(place) => {
-              setProjectId(place.projectId);
-              setSectionId(place.sectionId ?? '');
-            }}
-          />
+          {!phone && placement}
         </div>
 
         {/* Level 3, subtasks: open, with a heading and a count, one of the
@@ -583,28 +751,27 @@ export function Composer({
             <div className="composer-sub" key={index}>
               <span className="check p4" aria-hidden="true" />
               <TaskNameField
-                estimateOnly
                 autoFocus={false}
                 fieldClassName="subtaskfield"
                 value={content}
                 onChange={(value) => setSubtasks((prev) => prev.map((s, i) => (i === index ? value : s)))}
                 onBlur={() => setSubtasks((prev) => {
                   const trimmed = prev[index]?.trim();
-                  if (!trimmed) return prev.filter((_, i) => i !== index);
+                  if (!trimmed) { forgetRefusals(index); return prev.filter((_, i) => i !== index); }
                   return trimmed === prev[index] ? prev : prev.map((s, i) => (i === index ? trimmed : s));
                 })}
                 onSubmit={() => (document.activeElement as HTMLElement | null)?.blur()}
                 placeholder=""
                 ariaLabel={t('detail.subtasks')}
                 snapshot={snapshot}
-                naturalDates={false}
-                refusals={[]}
-                onRefusals={() => {}}
+                naturalDates={naturalDates}
+                refusals={subtaskRefusals[index] ?? []}
+                onRefusals={(next) => setSubtaskRefusals((prev) => ({ ...prev, [index]: next }))}
               />
               <button
                 className="iconbtn"
                 aria-label={t('common.cancel')}
-                onClick={() => setSubtasks((prev) => prev.filter((_, i) => i !== index))}
+                onClick={() => { forgetRefusals(index); setSubtasks((prev) => prev.filter((_, i) => i !== index)); }}
               >
                 <Icon name="close" size="sm" />
               </button>
@@ -613,7 +780,6 @@ export function Composer({
           <div className="composer-sub adding">
             <span className="check p4" aria-hidden="true" />
             <TaskNameField
-              estimateOnly
               autoFocus={false}
               fieldClassName="subtaskfield"
               value={subtaskDraft}
@@ -622,24 +788,38 @@ export function Composer({
                 const value = subtaskDraft.trim();
                 if (!value) return;
                 setSubtasks((prev) => [...prev, value]);
+                setSubtaskRefusals((prev) => ({ ...prev, [subtasks.length]: draftRefusals }));
                 setSubtaskDraft('');
+                setDraftRefusals([]);
               }}
               placeholder={t('composer.subtaskPlaceholder')}
               ariaLabel={t('detail.addSubtask')}
               snapshot={snapshot}
-              naturalDates={false}
-              refusals={[]}
-              onRefusals={() => {}}
+              naturalDates={naturalDates}
+              refusals={draftRefusals}
+              onRefusals={setDraftRefusals}
             />
           </div>
         </div>
 
+        </fieldset>
+        {files.length > 0 && <div className="composer-attachments" role="group" aria-label={t('composer.attachments')}>
+          <span className="sr" role="status">{t('composer.attachedCount', { count: files.length })}</span>
+          {files.map((entry) => <div className="composer-attachment" key={entry.id}>
+            <img src={entry.preview} alt="" /><span>{entry.file.name}</span>
+            <button className="iconbtn" disabled={saving || Boolean(createdTaskId)} aria-label={t('composer.removeAttachment', { name: entry.file.name })}
+              onClick={() => { URL.revokeObjectURL(entry.preview); uploaded.current.delete(entry.id); setFiles((previous) => previous.filter((file) => file.id !== entry.id)); }}>
+              <Icon name="close" size="sm" /></button>
+          </div>)}
+        </div>}
+        {createdTaskId && <p role="status" className="composer-attachment-status">{t('composer.attachmentRetry')}</p>}
         {/* Level 4, the way out, on its own bar: always in the same place. */}
         <div className="composer-actions">
           <span className="composer-hint" aria-hidden="true">
             <kbd>⌘</kbd><kbd>↵</kbd> {t('composer.hintAdd')}
           </span>
-          <button className="btn quiet" onClick={onClose}>{t('composer.cancel')}</button>
+          {phone && <span className="composer-place">{placement}</span>}
+          <button className="btn quiet composer-cancel" disabled={saving} onClick={() => void requestClose()}>{t('composer.cancel')}</button>
           {/* Everything typed can be read as a date, a project or a tag, and then
               there is no title left for Todoist: the button says so rather than
               doing nothing when clicked. */}
@@ -648,23 +828,19 @@ export function Composer({
             disabled={!parsed.content.trim() || saving}
             title={name.trim() && !parsed.content.trim() ? t('composer.needsTitle') : undefined}
             aria-busy={saving}
+            aria-label={saving ? t('composer.adding') : createdTaskId ? t('composer.retryAttachments') : t('composer.add')}
             onClick={() => void submit()}
           >
             {/* The window stays open while Todoist answers (#142): the button says
                 it is sending, rather than looking switched off. */}
-            {saving ? t('composer.adding') : t('composer.add')}
+            <span className="sendlabel">{saving ? t('composer.adding') : createdTaskId ? t('composer.retryAttachments') : t('composer.add')}</span>
+            <Icon name="arrow-up" className="sendicon" />
           </button>
         </div>
       </div>
     </Overlay>
     <ProjectSheet
-      target={newProject
-        ? {
-            mode: 'create',
-            workspaceId: null,
-            onCreated: (id) => { setProjectId(id); setSectionId(''); },
-          }
-        : null}
+      target={newProjectTarget}
       onClose={() => setNewProject(false)}
     />
     </>

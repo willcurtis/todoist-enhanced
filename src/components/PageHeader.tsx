@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { Icon } from './Icon';
 import { useT } from '@/hooks/useT';
 import { HireNote } from './HireNote';
+import { SurveyBanner } from './SurveyBanner';
 import { formatDuration } from '@/domain/estimates';
 import { loadTone, type LoadSummary } from '@/domain/load';
 
@@ -23,6 +24,8 @@ interface PageHeaderProps {
   /** Display and Insights: the controls for this page, on the title line. */
   actions?: ReactNode;
   load: LoadSummary;
+  /** A layout with its own navigable period cannot use the parent list’s totals. */
+  hideMetrics?: boolean;
   /** Opens the list of tasks on this page that have no estimate. */
   onOpenUnestimated?: () => void;
   /** Offers the time filter on this page. Left out on the pages it does not belong on. */
@@ -38,7 +41,7 @@ interface PageHeaderProps {
  * which the caller decides by passing it or not (#173).
  */
 export function PageHeader({
-  title, subtitle, actions, load, onOpenUnestimated, time, hireNote = true,
+  title, subtitle, actions, load, onOpenUnestimated, time, hireNote = true, hideMetrics = false,
 }: PageHeaderProps) {
   const { t, locale } = useT();
 
@@ -65,9 +68,8 @@ export function PageHeader({
         {actions && <div className="pactions">{actions}</div>}
       </div>
 
-      <div className="metrics">
+      {!hideMetrics && <div className="metrics">
         <span className="metric">
-          <Icon name="tasks" size="sm" />
           <b>{load.taskCount}</b> {t('metrics.taskWord', { count: load.taskCount })}
         </span>
 
@@ -86,10 +88,9 @@ export function PageHeader({
               title={durationLabel}
               data-tour="metrics"
             >
-              <Icon name="clock" size="sm" />
-              {load.estimatedMinutes > 0
+              <span>{load.estimatedMinutes > 0
                 ? <><b>{formatDuration(load.estimatedMinutes, locale)}</b> {t('metrics.estimatedWord')}</>
-                : t('metrics.noEstimates')}
+                : t('metrics.noEstimates')}</span>
             </button>
           </>
         )}
@@ -123,8 +124,9 @@ export function PageHeader({
             </span>
           </>
         )}
-      </div>
+      </div>}
       {hireNote && <HireNote />}
+      <SurveyBanner />
     </>
   );
 }

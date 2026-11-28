@@ -1,5 +1,8 @@
+import { useDataSnapshot } from '@/hooks/useDataSnapshot';
+import { openItems } from './store/selectors';
+import { useLabelRenames } from './hooks/useLabelRenames';
 import { EstimateConversion } from '@/components/overlays/EstimateConversion';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from './components/Icon';
 import { ThemeToggle } from './components/ThemeToggle';
 import { Sidebar } from './components/Sidebar';
@@ -7,6 +10,7 @@ import { BulkBar } from './components/BulkBar';
 import { DragProvider } from './components/dnd/DragProvider';
 import { Composer } from './components/overlays/Composer';
 import { TaskDetail } from './components/overlays/TaskDetail';
+import { useTodoistLinks } from './hooks/useTodoistLinks';
 import { Issues } from './components/overlays/Issues';
 import { Search } from './components/overlays/Search';
 import { Shortcuts } from './components/overlays/Shortcuts';
@@ -17,51 +21,66 @@ import { ProjectSheet, type ProjectSheetTarget } from './components/overlays/Pro
 import { Unestimated } from './components/overlays/Unestimated';
 import { ConfirmProvider } from './components/overlays/Confirm';
 import { Overlay } from './components/overlays/Overlay';
+import { IconTooltips } from './components/IconTooltips';
 import { QUICK_ADD, QuickAdd } from './QuickAdd';
 import { WeekView } from './views/WeekView';
+import { SearchView } from './views/SearchView';
 import { UpcomingView } from './views/UpcomingView';
 import { SimpleListView } from './views/SimpleListView';
+const WorkspaceView = lazy(() => import('./views/WorkspaceView').then((module) => ({ default: module.WorkspaceView })));
 import { ProjectView } from './views/ProjectView';
-import { LabelsView } from './views/LabelsView';
-import { FiltersView } from './views/FiltersView';
-import { InsightsView } from './views/InsightsView';
-import { ReviewView } from './views/ReviewView';
-import { SettingsView } from './views/SettingsView';
-import { EisenhowerView } from './views/EisenhowerView';
+const LabelsView = lazy(() => import('./views/LabelsView').then((module) => ({ default: module.LabelsView })));
+const FiltersView = lazy(() => import('./views/FiltersView').then((module) => ({ default: module.FiltersView })));
+const InsightsView = lazy(() => import('./views/InsightsView').then((module) => ({ default: module.InsightsView })));
+const ReviewView = lazy(() => import('./views/ReviewView').then((module) => ({ default: module.ReviewView })));
+const SettingsView = lazy(() => import('./views/SettingsView').then((module) => ({ default: module.SettingsView })));
+const EisenhowerView = lazy(() => import('./views/EisenhowerView').then((module) => ({ default: module.EisenhowerView })));
 import { ConnectView } from './views/ConnectView';
 import { EstimateStorageDialog } from './components/overlays/EstimateStorageDialog';
-import { Walkthrough } from './components/overlays/Walkthrough';
+const Walkthrough = lazy(() => import('./components/overlays/Walkthrough').then((module) => ({ default: module.Walkthrough })));
+import { PomodoroFocus } from './components/overlays/PomodoroFocus';
+import { PomodoroAsk } from './components/overlays/PomodoroAsk';
+import { usePomodoro } from './store/pomodoro';
 import { Tour } from './components/overlays/Tour';
-import { WhatsNew, type WhatsNewScope } from './components/overlays/WhatsNew';
-import { hasChanges, parseChangelog, unseenReleases } from './domain/changelog';
+import { InstallPrompt } from './components/overlays/InstallPrompt';
+import type { WhatsNewScope } from './components/overlays/WhatsNew';
+const WhatsNew = lazy(() => import('./components/overlays/WhatsNew').then((module) => ({ default: module.WhatsNew })));
+import { compareVersions, hasChanges, parseChangelog, unseenReleases } from './domain/changelog';
 import { VERSION } from './app-info';
 import { hasOnboarded, shouldAskEstimateStorage } from './domain/onboarding';
 import { useStore } from './store/store';
-import type { Accent, Theme } from './store/prefs';
+import { FALLBACK_HOME, type Accent, type DarkStyle, type Theme } from './store/prefs';
 import { ACCENT_TOKENS, accentFamily, backdropGradient, hexToHsl } from './domain/accent';
 import { useT } from './hooks/useT';
 import { useSelectionBlocks } from './hooks/useSelectionBlocks';
 import { useKeyboard } from './hooks/useKeyboard';
 import { useData } from './hooks/useData';
-import { navigate, useRoute, type Route } from './hooks/useRoute';
-import { rootItems } from './store/selectors';
+import { navigate, routeKey, useRoute, type Route } from './hooks/useRoute';
+import { labelRoots, rootItems } from './store/selectors';
 import { detectConflicts } from './domain/conflicts';
 import { placementForPage } from './domain/dnd';
 import { useParentEstimates } from './hooks/useParentEstimates';
-import { anytimeItems, bucketOf, hasLabel, somedayItems, upcomingItems, weekItems } from './domain/views';
-import { effectiveEstimate } from './domain/estimates';
+import { bucketOf, monthItems, somedayItems, weekItems } from './domain/views';
+import { unestimatedWorkload } from './domain/load';
 import type { Item } from './domain/types';
 import type { TranslationKey } from './i18n';
+import { useUpdateReady } from './lib/appUpdate';
+import { usePhone } from './hooks/usePhone';
+import { UpdateCard } from './components/UpdateCard';
+import { MacUpdateCard } from './components/MacUpdateCard';
 
 export function App() {
+  useLabelRenames();
   const { t } = useT();
   const ready = useStore((s) => s.ready);
   const connected = useStore((s) => s.connected);
   const init = useStore((s) => s.init);
   const startPolling = useStore((s) => s.startPolling);
   const locale = useStore((s) => s.prefs.locale);
-  const homepage = useStore((s) => s.prefs.homepage);
+  /* The matrix is optional: switched off while it is the homepage, the app opens on the week instead of an empty page (#449). */
+  const homepage = useStore((s) => s.prefs.homepage === 'matrix' && !s.prefs.eisenhowerEnabled ? FALLBACK_HOME : s.prefs.homepage);
   const theme = useStore((s) => s.prefs.theme);
+  const darkStyle = useStore((s) => s.prefs.darkStyle);
   const accent = useStore((s) => s.prefs.accent);
   const accentCustom = useStore((s) => s.prefs.accentCustom);
   const taskChips = useStore((s) => s.prefs.taskChips);
@@ -84,6 +103,8 @@ export function App() {
   const toasts = useStore((s) => s.toasts);
   const dismissToast = useStore((s) => s.dismissToast);
   const syncState = useStore((s) => s.syncState);
+  const settingsChecked = useStore((s) => s.settingsChecked);
+  const settingsUnavailable = useStore((s) => s.settingsUnavailable);
   const whatsNewOn = useStore((s) => s.prefs.whatsNew);
   const seenVersion = useStore((s) => s.prefs.seenVersion);
   const setPrefs = useStore((s) => s.setPrefs);
@@ -114,8 +135,10 @@ export function App() {
   }, [insightsOpen]);
   const openSidePanel = useStore((s) => s.openSidePanel);
   const closeSidePanel = useStore((s) => s.closeSidePanel);
-  const setInsightsOpen = (open: boolean) =>
-    (open ? openSidePanel('insights') : closeSidePanel('insights'));
+  /* Stable, or every render of App (a dialog opening, a page changing) hands
+     the page new props and redraws every row of it (#367). */
+  const setInsightsOpen = useCallback((open: boolean) =>
+    (open ? openSidePanel('insights') : closeSidePanel('insights')), [openSidePanel, closeSidePanel]);
   /* Not a boolean: what the sheet was opened to do — create one here, or edit
      that one — is carried by the open state itself. */
   const [projectSheet, setProjectSheet] = useState<ProjectSheetTarget>(null);
@@ -179,10 +202,10 @@ export function App() {
   const [scheme, setScheme] = useState<'light' | 'dark'>(
     () => document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
   );
-  useEffect(() => applyTheme(theme, setScheme), [theme]);
+  useEffect(() => applyTheme(theme, darkStyle, setScheme), [theme, darkStyle]);
   /* Also on `scheme`: a custom accent is two families, and which one is
      written depends on the scheme that ended up resolved. */
-  useEffect(() => applyAccent(accent, accentCustom), [accent, accentCustom, scheme]);
+  useEffect(() => applyAccent(accent, accentCustom), [accent, accentCustom, scheme, darkStyle]);
   useEffect(() => { document.documentElement.dataset.chips = taskChips; }, [taskChips]);
   /* The frame, written on <html> like the theme and for the same reason: the
      stylesheet decides what each choice looks like, and theme-boot.js reads
@@ -232,7 +255,7 @@ export function App() {
     /* The render that closes the tour still carries the demo's user, put back
        by the time this runs: the store is asked, not the render (#212). */
     const liveUserId = useStore.getState().snapshot.user?.id;
-    if (!QUICK_ADD && !tourOpen && ready && (connected || demo) && !hasOnboarded(liveUserId) && !onboardingStarted) {
+    if (!QUICK_ADD && !tourOpen && ready && (connected || demo) && (demo || settingsChecked) && !hasOnboarded(liveUserId) && !onboardingStarted) {
       setOnboardingStarted(true);
       /* Somebody meeting the app for the first time is getting the tour; a
          list of what changed since a version they never used is not news. */
@@ -240,7 +263,7 @@ export function App() {
       navigate('week');
       setWalkthrough(true);
     }
-  }, [ready, connected, demo, userId, tourOpen, onboardingStarted, setPrefs, setWalkthrough]);
+  }, [ready, connected, demo, settingsChecked, userId, tourOpen, onboardingStarted, setPrefs, setWalkthrough]);
 
   /* An account set up before 2.0 is asked once for the choices that came with
      it (the look, the sidebar, what a task shows). Not the demo, which only
@@ -251,11 +274,11 @@ export function App() {
        has the demo's user and the tour's settings, which looked like an account
        that had never seen the Setup (#212). */
     const live = useStore.getState();
-    if (QUICK_ADD || tourOpen || !ready || !connected || demo || !settled || !hasOnboarded(live.snapshot.user?.id)) return;
+    if (QUICK_ADD || tourOpen || !ready || !connected || demo || !settingsChecked || !hasOnboarded(live.snapshot.user?.id)) return;
     if (live.prefs.setupDone || setupAsked.current) return;
     setupAsked.current = true;
     setWalkthrough(true);
-  }, [ready, connected, demo, settled, userId, tourOpen, setupDone, setWalkthrough]);
+  }, [ready, connected, demo, settingsChecked, userId, tourOpen, setupDone, setWalkthrough]);
 
   /* The first sync after loading is what brings the account's settings — and
      with them the version already seen on another device. Asked before it,
@@ -272,7 +295,7 @@ export function App() {
   useEffect(() => {
     if (QUICK_ADD || !ready || !connected || demo || !settled || !hasOnboarded(userId)) return;
     if (tourOpen || walkthroughOpen || whatsNew || !setupDone) return;
-    if (seenVersion === VERSION) return;
+    if (seenVersion && compareVersions(seenVersion, VERSION) >= 0) return;
     let cancelled = false;
     void import('../CHANGELOG.md?raw').then(({ default: source }) => {
       if (cancelled) return;
@@ -287,6 +310,28 @@ export function App() {
     return () => { cancelled = true; };
   }, [ready, connected, demo, settled, userId, tourOpen, walkthroughOpen, whatsNew,
     seenVersion, whatsNewOn, setPrefs, setupDone]);
+
+  /* The task the full screen carries is edited there: the window behind it would be a second editor of the same task. */
+  const pomodoroFullscreen = usePomodoro((s) => s.fullscreen);
+  useEffect(() => { if (pomodoroFullscreen) setOpenTaskId(null); }, [pomodoroFullscreen]);
+  useEffect(() => {
+    const open = (event: Event) => { const id = (event as CustomEvent<string>).detail; if (id) setOpenTaskId(id); };
+    window.addEventListener('pomodoro:open-task', open);
+    return () => window.removeEventListener('pomodoro:open-task', open);
+  }, []);
+  /* A timer left by another account is not this one's. */
+  useEffect(() => { if (ready && userId) usePomodoro.getState().claim(String(userId)); }, [ready, userId]);
+
+  /* The Pomodoro arrived after the setup: whoever already went through it is
+     asked how it should open, once, after What's new. */
+  const pomodoroAsked = useStore((s) => s.prefs.pomodoroAsked);
+  const [askPomodoro, setAskPomodoro] = useState(false);
+  useEffect(() => {
+    if (QUICK_ADD || demo || !ready || !connected || !settled || !hasOnboarded(userId)) return;
+    if (tourOpen || walkthroughOpen || whatsNew || !setupDone || seenVersion !== VERSION) return;
+    if (!pomodoroAsked) setAskPomodoro(true);
+  }, [ready, connected, demo, settled, userId, tourOpen, walkthroughOpen, whatsNew, setupDone, seenVersion, pomodoroAsked]);
+
 
   const storageOpen = shouldAskEstimateStorage({
     ready: ready && connected && Boolean(userId), settled, demo, quickAdd: QUICK_ADD,
@@ -307,7 +352,16 @@ export function App() {
     return () => window.removeEventListener('enhanced:changelog', show);
   }, []);
 
+  /* theme-boot.js marks the Quick Add window transparent before its first
+     paint; the sign-in page it shows before there is an account needs its
+     background back. */
+  useEffect(() => {
+    if (QUICK_ADD) document.documentElement.classList.toggle('quickadd', !ready || connected);
+  }, [ready, connected]);
+
   if (!ready) {
+    // The Quick Add window stays clear until the composer can be drawn.
+    if (QUICK_ADD) return null;
     return <div className="connect"><p className="empty">{t('common.loading')}</p></div>;
   }
 
@@ -321,7 +375,7 @@ export function App() {
      neutral screen rather than the views, which the Setup would then cover a
      few seconds later (#7). An account this browser already knows as set up
      goes straight in; a failed sync shows the app and its error. */
-  const setupUnknown = !demo && !tourOpen && !settled && !walkthroughOpen && syncState !== 'error'
+  const setupUnknown = !demo && !tourOpen && !settingsChecked && !settingsUnavailable && !walkthroughOpen && syncState !== 'error' && syncState !== 'offline'
     && (!userId || !hasOnboarded(userId) || !setupDone);
   if (setupUnknown) {
     return (
@@ -334,6 +388,7 @@ export function App() {
 
   return (
     <>
+      <IconTooltips />
       <ConfirmProvider>
         <DragProvider>
           <AppShell
@@ -369,7 +424,11 @@ export function App() {
       <EstimateStorageDialog onConvert={(target) => setConversionRequest((previous) => ({ target, request: previous.request + 1 }))} open={storageOpen && !demo && !tourOpen && !walkthroughOpen && !whatsNew} onClose={() => { setStorageDismissed(userId ?? null); }} />
       <EstimateConversion target={conversionRequest.target} openRequest={conversionRequest.request} hideTrigger />
       <ShareSheet projectId={shareProject} onClose={() => setShareProject(null)} />
-      <Walkthrough
+      <PomodoroFocus />
+      <MacUpdateCard />
+      <PomodoroAsk open={askPomodoro && !pomodoroAsked} onClose={() => setAskPomodoro(false)} />
+      {walkthroughOpen && <Suspense fallback={null}>
+        <Walkthrough
         open={walkthroughOpen}
         onDone={() => setWalkthrough(false)}
         onTour={() => {
@@ -380,6 +439,7 @@ export function App() {
           setTourOpen(true);
         }}
       />
+      </Suspense>}
       <Tour
         open={tourOpen}
         versions={tourVersions}
@@ -388,8 +448,13 @@ export function App() {
           setTourVersions(null);
         }}
       />
-      <WhatsNew
+      {whatsNew !== null && <Suspense fallback={null}>
+        <WhatsNew
         scope={whatsNew}
+        onSeeChangelog={() => {
+          setPrefs({ seenVersion: VERSION });
+          setWhatsNew('all');
+        }}
         onClose={() => {
           if (whatsNew !== 'all') setPrefs({ seenVersion: VERSION });
           setWhatsNew(null);
@@ -403,6 +468,7 @@ export function App() {
           window.setTimeout(() => setTourOpen(true), 100);
         }}
       />
+      </Suspense>}
 
       {/* Both lanes are always in the page, empty when there is nothing to
           say: a live region has to exist before its text is put in, or most
@@ -428,6 +494,11 @@ export function App() {
                     onClick={() => { toast.undo?.(); dismissToast(toast.id); }}
                   >
                     {t('common.undo')}
+                  </button>
+                )}
+                {toast.action && (
+                  <button onClick={() => { toast.action?.run(); dismissToast(toast.id); }}>
+                    {toast.action.label}
                   </button>
                 )}
                 {/* Only puts the toast away. What Undo would do stays reachable
@@ -477,6 +548,8 @@ interface ShellProps {
 }
 
 export interface ComposerPlacement {
+  minutes?: number;
+  responsibleUid?: string | null;
   projectId?: string;
   sectionId?: string;
   date?: string;
@@ -500,15 +573,18 @@ export interface ComposerPlacement {
  * a moment later, once preferences have loaded out of IndexedDB.
  */
 function applyTheme(
-  theme: Theme, onResolved: (scheme: 'light' | 'dark') => void,
+  theme: Theme, darkStyle: DarkStyle, onResolved: (scheme: 'light' | 'dark') => void,
 ): (() => void) | undefined {
   const root = document.documentElement;
   const media = window.matchMedia('(prefers-color-scheme: dark)');
   const apply = () => {
     const resolved = theme === 'system' ? (media.matches ? 'dark' : 'light') : theme;
     root.dataset.theme = resolved;
+    /* Pure black is a way of being dark, so it only exists while the scheme is dark (#346). */
+    if (resolved === 'dark' && darkStyle === 'amoled') root.dataset.dark = 'amoled';
+    else delete root.dataset.dark;
     onResolved(resolved);
-    try { localStorage.setItem('theme', theme); } catch { /* storage may be blocked */ }
+    try { localStorage.setItem('theme', theme); localStorage.setItem('darkStyle', darkStyle); } catch { /* storage may be blocked */ }
     paintBrowserChrome();
   };
   apply();
@@ -541,6 +617,8 @@ function applyAccent(accent: Accent, custom: string): void {
     for (const [token, value] of Object.entries(accentFamily(custom, scheme))) {
       root.style.setProperty(`--${token}`, value);
     }
+    /* The sidebar is black in AMOLED, whatever the custom accent would tint it. */
+    if (root.dataset.dark === 'amoled') root.style.setProperty('--sidebar', '#000');
   }
 
   /* The coloured background is drawn from whatever `--accent` ended up being,
@@ -577,16 +655,18 @@ function applyAccent(accent: Accent, custom: string): void {
 function paintBrowserChrome(): void {
   const meta = document.querySelector('meta[name="theme-color"]');
   if (!meta) return;
-  const accent = getComputedStyle(document.documentElement)
-    .getPropertyValue('--accent').trim();
+  /* Pure black blends the status bar into the page; otherwise it wears the accent. */
+  const accent = document.documentElement.dataset.dark === 'amoled'
+    ? '#000000'
+    : getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
   if (accent) meta.setAttribute('content', accent);
 }
 
 /** The pages that list tasks to work through, which is where "I have time" is offered (#159). */
-const TIME_PAGES = new Set<Route['view']>(['week', 'today', 'project', 'label', 'inbox', 'someday']);
+const TIME_PAGES = new Set<Route['view']>(['week', 'today', 'project', 'label', 'inbox', 'month', 'someday']);
 
 function AppShell({
-  route, openTaskId, setOpenTaskId, composerOpen, setComposerOpen,
+  route: liveRoute, openTaskId, setOpenTaskId, composerOpen, setComposerOpen,
   searchOpen, setSearchOpen, searchSeed, openSearch, shortcutsOpen, setShortcutsOpen,
   issuesOpen, setIssuesOpen,
   insightsOpen, setInsightsOpen, projectSheet, setProjectSheet,
@@ -594,17 +674,21 @@ function AppShell({
   placement, setPlacement,
 }: ShellProps) {
   const { t } = useT();
-  const { snapshot, items, childrenOf } = useData();
+  /* The navigation answers a click at once; the page it leads to is drawn
+     behind it, and a second click starts over rather than waiting (#514).
+     Everything that describes the page on screen follows the page. */
+  const route = useDeferredValue(liveRoute);
+  const { snapshot, items, childrenOf } = useData(route.view === 'project' ? `project:${route.id}` : route.view === 'label' ? `label:${route.id}` : route.view === 'filter' ? `filter:${route.id}` : route.view);
   const conflictSettings = useStore((s) => s.prefs.conflicts);
   const demo = useStore((s) => s.demo);
+  const updateReady = useUpdateReady();
+  const phone = usePhone();
   const sidebarCollapsed = useStore((s) => s.prefs.sidebarCollapsed);
-  const weekLayout = useStore((s) => s.prefs.weekLayout);
   const density = useStore((s) => s.prefs.density);
-  const leaveDemo = useStore((s) => s.disconnect);
   const clearSelection = useStore((s) => s.clearSelection);
 
   const roots = useMemo(() => rootItems(items), [items]);
-  const snapshotForBell = useStore((s) => s.snapshot);
+  const snapshotForBell = useDataSnapshot();
   const conflictCount = useMemo(
     () => detectConflicts(roots, childrenOf, conflictSettings).length + unreadCount(snapshotForBell),
     [roots, childrenOf, conflictSettings, snapshotForBell],
@@ -622,14 +706,14 @@ function AppShell({
       }
       case 'label':
         return {
-          contextItems: route.id ? roots.filter((i) => hasLabel(i, route.id!)) : [],
+          contextItems: route.id ? labelRoots(items, route.id, snapshot) : [],
           contextLabel: route.id ?? '',
         };
       case 'week':
         return {
           /* The page's own scope, or the header and every dialog opened from
              it would describe a week this page is not showing. */
-          contextItems: weekLayout === 'split' ? anytimeItems(roots) : weekItems(roots),
+          contextItems: weekItems(roots),
           contextLabel: t('nav.week'),
         };
       case 'today': {
@@ -643,9 +727,11 @@ function AppShell({
         };
       }
       case 'upcoming':
-        return { contextItems: upcomingItems(roots), contextLabel: t('nav.upcoming') };
+        return { contextItems: roots.filter((item) => ['overdue', 'today', 'upcoming'].includes(bucketOf(item))), contextLabel: t('nav.upcoming') };
       case 'review':
         return { contextItems: weekItems(roots), contextLabel: t('nav.review') };
+      case 'month':
+        return { contextItems: monthItems(roots), contextLabel: t('nav.month') };
       case 'someday':
         return { contextItems: somedayItems(roots), contextLabel: t('nav.someday') };
       case 'inbox': {
@@ -660,10 +746,10 @@ function AppShell({
       default:
         return { contextItems: roots, contextLabel: t(`nav.${route.view}` as TranslationKey) };
     }
-  }, [route, roots, snapshot.projects, snapshot.user?.inbox_project_id, t, weekLayout]);
+  }, [route, roots, items, snapshot, t]);
 
   const unestimatedItems = useMemo(
-    () => contextItems.filter((i) => effectiveEstimate(i, childrenOf).minutes === null),
+    () => unestimatedWorkload(contextItems, childrenOf),
     [contextItems, childrenOf],
   );
   /* The estimate pass is for the page in front, unless something else names
@@ -672,7 +758,7 @@ function AppShell({
 
   /* Every way out of the browse page is a navigation, so one effect closes it
      rather than each of its thirty buttons remembering to. */
-  useEffect(() => setBrowseOpen(false), [route.view, route.id, route.sectionId, setBrowseOpen]);
+  useEffect(() => setBrowseOpen(false), [liveRoute.view, liveRoute.id, liveRoute.sectionId, setBrowseOpen]);
 
   /* The "I have time" panel answers about the page it is on. A page with no
      pill for it (Upcoming, Insights, the review) has nothing to ask it of, so
@@ -685,7 +771,7 @@ function AppShell({
 
   /* A selection belongs to the page it was made on. Carrying it to the next
      one would leave a bar offering to delete tasks that are no longer shown. */
-  useEffect(() => clearSelection(), [route.view, route.id, route.sectionId, clearSelection]);
+  useEffect(() => clearSelection(), [route.view, route.id, route.sectionId, route.query, clearSelection]);
   useEffect(() => {
     const onBackground = (event: MouseEvent) => {
       if (document.querySelector('[role="dialog"]')) return;
@@ -711,21 +797,42 @@ function AppShell({
    * intersection observer answers without running anything while nothing is
    * happening.
    */
-  const [titleShown, setTitleShown] = useState(false);
+  const mobileTitleRef = useRef<HTMLElement>(null);
   useEffect(() => {
     const screen = document.querySelector('.screen.active');
-    const heading = screen?.querySelector('.ptitle');
-    if (!screen || !heading) { setTitleShown(false); return; }
+    mobileTitleRef.current?.classList.remove('shown');
+    if (!screen) return;
     const watch = new IntersectionObserver(
-      ([entry]) => setTitleShown(!entry.isIntersecting),
+      ([entry]) => mobileTitleRef.current?.classList.toggle('shown', !entry.isIntersecting),
       { root: screen, threshold: 0 },
     );
-    watch.observe(heading);
-    return () => watch.disconnect();
+    const attach = () => {
+      const heading = screen.querySelector('.ptitle');
+      if (!heading) return false;
+      watch.observe(heading);
+      return true;
+    };
+    const pending = new MutationObserver(() => { if (attach()) pending.disconnect(); });
+    if (!attach()) pending.observe(screen, { childList: true, subtree: true });
+    return () => { pending.disconnect(); watch.disconnect(); };
     // A new page brings a new heading to watch.
   }, [route.view, route.id]);
 
-  const openTask = (id: string) => setOpenTaskId(id);
+  /* Whether the page has been scrolled at all: the bar on a phone is clear
+     at the top of a page and blurs once something goes under it (#291). */
+  const mobileTopRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const screen = document.querySelector('.screen.active');
+    if (!screen) { mobileTopRef.current?.classList.remove('scrolled'); return; }
+    const sync = () => mobileTopRef.current?.classList.toggle('scrolled', screen.scrollTop > 4);
+    sync();
+    screen.addEventListener('scroll', sync, { passive: true });
+    return () => screen.removeEventListener('scroll', sync);
+  }, [route.view, route.id]);
+
+  const openTask = useCallback((id: string) => setOpenTaskId(id), [setOpenTaskId]);
+  // A link to a Todoist item the app has opens here instead of in Todoist (#419).
+  useTodoistLinks(openTask, useCallback(() => setOpenTaskId(null), [setOpenTaskId]));
   const addTask = () => {
     setPlacement(placementForPage(route, snapshot.user?.inbox_project_id));
     setComposerOpen(true);
@@ -735,79 +842,44 @@ function AppShell({
      in `App` because deleting a task asks for confirmation, and the dialog
      that asks lives inside this shell. */
   useSelectionBlocks();
+  /* The page in front is still the one being left until the next is drawn. */
+  const navigating = useRef(false);
+  useLayoutEffect(() => { navigating.current = route !== liveRoute; }, [route, liveRoute]);
   useKeyboard({
     openTask,
     openSearch,
     openComposer: addTask,
     openShortcuts: () => setShortcutsOpen(true),
+    navigating: () => navigating.current,
   });
-  const addTaskTo = (next: ComposerPlacement) => {
+  const addTaskTo = useCallback((next: ComposerPlacement) => {
     setPlacement(next);
     setComposerOpen(true);
-  };
-  const openInsights = () => setInsightsOpen(true);
-  const openUnestimated = (tasks?: Item[]) => {
+  }, [setPlacement, setComposerOpen]);
+  const openInsights = useCallback(() => setInsightsOpen(true), [setInsightsOpen]);
+  const openUnestimated = useCallback((tasks?: Item[]) => {
     // A click hands its event to whatever it calls: only a list is a list.
     setUnestimatedFor(Array.isArray(tasks) ? tasks : null);
     setUnestimatedOpen(true);
-  };
-  const viewProps = {
+  }, [setUnestimatedOpen]);
+  const viewProps = useMemo(() => ({
     onOpen: openTask,
     onInsights: openInsights,
     onUnestimated: openUnestimated,
     onAddTaskTo: addTaskTo,
     onProjectSheet: setProjectSheet,
-  };
+  }), [openTask, openInsights, openUnestimated, addTaskTo, setProjectSheet]);
 
-  return (
-    <div
-      className={`app${demo ? ' demo' : ''}${sidebarCollapsed ? ' collapsed' : ''}`}
-      data-density={density}
-    >
-      {demo && (
-        <div className="demobanner" role="status">
-          <Icon name="warning" size="sm" />
-          <span>{t('demo.banner')}</span>
-          <button onClick={() => void leaveDemo()}>{t('demo.exit')}</button>
-        </div>
-      )}
-      <Sidebar
-        route={route}
-        onAddTask={addTask}
-        onSearch={() => setSearchOpen(true)}
-        onIssues={() => setIssuesOpen(true)}
-        onProjectSheet={setProjectSheet}
-        issuesCount={conflictCount}
-      />
-
-      <main className="workspace">
-        <header className="mobile-top">
-          {/* This opened My week, whatever it said. It opens the navigation. */}
-          <button
-            className="iconbtn"
-            aria-label={t('nav.openNavigation')}
-            onClick={() => setBrowseOpen(true)}
-          >
-            <Icon name="menu" />
-          </button>
-          {/* The page names itself twice on a phone — once in this bar and once
-              as the heading under it — which costs a row of a short screen to
-              say nothing. The bar holds the name back until the heading has
-              scrolled away, which is the same title arriving where it is
-              needed rather than a second one standing beside it. */}
-          <strong className={titleShown ? ' shown' : ''}>{contextLabel}</strong>
-          <ThemeToggle compact />
-          <button className="iconbtn" aria-label={t('nav.search')} onClick={() => setSearchOpen(true)}>
-            <Icon name="search" />
-          </button>
-        </header>
-
-        <section className="screen active">
+  // Overlay state belongs to the shell; keep the unchanged page subtree intact.
+  const pageContent = useMemo(() => (<Suspense fallback={<p role="status">{t('common.loading')}</p>}>
           {route.view === 'week' && (
-            <WeekView {...viewProps} scope={weekLayout === 'split' ? 'anytime' : 'all'} />
+            <WeekView {...viewProps} scope="all" />
           )}
+          {route.view === 'workspace' && <WorkspaceView key={`${snapshot.user?.id}:${route.id}`} workspaceId={route.id ?? 'personal'} />}
           {route.view === 'today' && <WeekView {...viewProps} scope="today" />}
+          {route.view === 'search' && <SearchView query={route.query ?? ''} onOpen={openTask} />}
           {route.view === 'upcoming' && <UpcomingView {...viewProps} />}
+          {route.view === 'month' && <SimpleListView kind="month" {...viewProps} />}
           {route.view === 'someday' && <SimpleListView kind="someday" {...viewProps} />}
           {/* The Inbox is a project like the others, with sections of its own
              : it is drawn by the project page, which is what shows them. */}
@@ -831,33 +903,86 @@ function AppShell({
           {route.view === 'review' && <ReviewView onOpen={openTask} />}
           {route.view === 'insights' && <InsightsView onOpen={openTask} />}
           {route.view === 'settings' && <SettingsView />}
+  </Suspense>), [route.view, route.id, route.sectionId, route.query, snapshot.user?.id,
+    snapshot.user?.inbox_project_id, viewProps, openTask, openUnestimated, t]);
+
+  const insightsProject = route.view === 'project' ? route.id : route.view === 'inbox' ? snapshot.user?.inbox_project_id : undefined;
+  return (
+    <div
+      className={`app${demo ? ' demo' : ''}${sidebarCollapsed ? ' collapsed' : ''}`}
+      data-density={density}
+    >
+      <Sidebar
+        route={liveRoute}
+        onAddTask={addTask}
+        onSearch={() => setSearchOpen(true)}
+        onIssues={() => setIssuesOpen(true)}
+        onProjectSheet={setProjectSheet}
+        issuesCount={conflictCount}
+      />
+
+      <main className="workspace">
+        <header ref={mobileTopRef} className="mobile-top">
+          {/* This opened My week, whatever it said. It opens the navigation. */}
+          <button
+            className="iconbtn hasdot"
+            aria-label={t('nav.openNavigation')}
+            onClick={() => setBrowseOpen(true)}
+          >
+            <Icon name="menu" />
+            {/* A new version waits at the foot of the navigation: the dot says where to look. */}
+            {updateReady && <span className="belldot" aria-hidden="true" />}
+          </button>
+          {/* The page names itself twice on a phone — once in this bar and once
+              as the heading under it — which costs a row of a short screen to
+              say nothing. The bar holds the name back until the heading has
+              scrolled away, which is the same title arriving where it is
+              needed rather than a second one standing beside it. */}
+          <strong ref={mobileTitleRef}>{contextLabel}</strong>
+          <span className="mobile-top-end">
+            <ThemeToggle compact />
+            {/* The demo said so in a banner that cost a row of a short screen;
+                it is a chip now, and the way out is where it always was, in
+                the navigation (#291). */}
+            {demo && (
+              <button className="demochip" onClick={() => setBrowseOpen(true)}>{t('demo.chip')}</button>
+            )}
+            <button className="iconbtn" aria-label={t('nav.search')} onClick={() => setSearchOpen(true)}>
+              <Icon name="search" />
+            </button>
+          </span>
+        </header>
+
+        {/* Which page is drawn, which can be a moment behind the address (#514). */}
+        <section className="screen active" data-route={routeKey(route)}>
+          {pageContent}
         </section>
 
         <nav className="mobile-nav" aria-label={t('nav.projects')}>
           <button
-            aria-current={route.view === 'inbox' ? 'page' : undefined}
+            aria-current={liveRoute.view === 'inbox' ? 'page' : undefined}
             onClick={() => navigate('inbox')}
-          >
+           aria-label={t('nav.inbox')}>
             <Icon name="inbox" size="lg" />
-            {t('nav.inbox')}
+            {t('nav.tab.inbox')}
           </button>
           <button
-            aria-current={route.view === 'week' ? 'page' : undefined}
+            aria-current={liveRoute.view === 'week' ? 'page' : undefined}
             onClick={() => navigate('week')}
-          >
+           aria-label={t('nav.week')}>
             <Icon name="week" size="lg" />
-            {t('nav.week')}
+            {t('nav.tab.week')}
           </button>
           <button className="fab" aria-label={t('nav.addTask')} onClick={addTask}>
             {/* The stylesheet paints the round accent disc on this wrapper. */}
             <i><Icon name="plus" /></i>
           </button>
           <button
-            aria-current={route.view === 'upcoming' ? 'page' : undefined}
+            aria-current={liveRoute.view === 'upcoming' ? 'page' : undefined}
             onClick={() => navigate('upcoming')}
-          >
+           aria-label={t('nav.upcoming')}>
             <Icon name="upcoming" size="lg" />
-            {t('nav.upcoming')}
+            {t('nav.tab.upcoming')}
           </button>
           {/* Browse was here and in the bar at the top of every page, which is
               one destination taking two of the five places a phone has. It
@@ -865,11 +990,11 @@ function AppShell({
               slot it gives up goes to a destination: Someday, which was
               otherwise two taps away behind that same menu. */}
           <button
-            aria-current={route.view === 'someday' ? 'page' : undefined}
+            aria-current={liveRoute.view === 'someday' ? 'page' : undefined}
             onClick={() => navigate('someday')}
-          >
+           aria-label={t('nav.someday')}>
             <Icon name="someday" size="lg" />
-            {t('nav.someday')}
+            {t('nav.tab.someday')}
           </button>
         </nav>
       </main>
@@ -880,8 +1005,10 @@ function AppShell({
         defaultProjectId={placement.projectId}
         defaultSectionId={placement.sectionId}
         defaultDate={placement.date}
+        defaultMinutes={placement.minutes}
         defaultLabels={placement.labels}
         defaultPriority={placement.priority}
+        defaultResponsibleUid={placement.responsibleUid}
       />
       <TaskDetail
         taskId={openTaskId}
@@ -918,8 +1045,8 @@ function AppShell({
             </button>
           </div>
           <Sidebar
-            route={route}
-            variant="sheet"
+            route={liveRoute}
+                variant="sheet"
             onAddTask={() => { setBrowseOpen(false); addTask(); }}
             onSearch={() => { setBrowseOpen(false); setSearchOpen(true); }}
             onIssues={() => { setBrowseOpen(false); setIssuesOpen(true); }}
@@ -931,16 +1058,22 @@ function AppShell({
       <Unestimated
         open={unestimatedOpen}
         onClose={() => { setUnestimatedOpen(false); setUnestimatedFor(null); }}
-        items={unestimatedFor ?? unestimatedItems}
+        items={unestimatedFor ? unestimatedWorkload(unestimatedFor, childrenOf) : unestimatedItems}
         onOpen={openTask}
       />
       <BulkBar />
+      {/* Where the sidebar's line cannot be seen, the new version is announced on its own. */}
+      {(phone || sidebarCollapsed) && <UpdateCard floating />}
+      <InstallPrompt />
 
       <InsightsPanel
+        /* The Inbox is a project too, and gets the same totals as one (#239). */
+        projectId={insightsProject}
+        viewKey={insightsProject ? undefined : route.view === 'label' ? `label:${route.id}` : route.view === 'filter' ? `filter:${route.id}` : route.view}
         open={insightsOpen}
         onClose={() => setInsightsOpen(false)}
         contextLabel={contextLabel}
-        items={contextItems}
+        items={insightsProject ? rootItems(openItems(snapshot)).filter((item) => item.project_id === insightsProject) : contextItems}
         onOpenTask={openTask}
       />
     </div>

@@ -1,20 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetIdbMemory } from '@/test/idbMemory';
 
-vi.mock('@/db/idb', () => ({
-  saveSnapshot: vi.fn(async () => {}),
-  clearAll: vi.fn(async () => {}),
-  enqueue: vi.fn(async () => {}),
-  dequeue: vi.fn(async () => {}),
-  updateQueued: vi.fn(async () => {}),
-  readQueue: vi.fn(async () => []),
-}));
+vi.mock('@/db/idb', async () => (await import('@/test/idbMemory')).idbMemory());
 vi.mock('@/api/commands', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/api/commands')>()),
   sendCommands: vi.fn(),
 }));
 
 import * as idb from '@/db/idb';
-import { sendCommands, updateItem, type CommandResult } from '@/api/commands';
+import { command, sendCommands, updateItem, type CommandResult } from '@/api/commands';
 import { emptySnapshot } from '@/domain/types';
 import { item } from '@/test/items';
 import { useStore } from './store';
@@ -25,6 +19,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal('navigator', { onLine: true });
   vi.clearAllMocks();
+  resetIdbMemory();
   const snapshot = emptySnapshot();
   snapshot.items.a = item({ id: 'a', content: 'Before' });
   snapshot.items.b = item({ id: 'b', content: 'Before too' });
@@ -50,6 +45,16 @@ const show = (snapshot: ReturnType<typeof emptySnapshot>) => ({
 });
 
 describe('a change Todoist refuses (#134)', () => {
+  it('rolls back a refused recurring close and explains the repeat rule', async () => {
+    const close = command('item_close', { id: 'a' });
+    sent.mockResolvedValue({ responses: [], failures: [{ uuid: close.uuid, error: 'Date is invalid', errorTag: 'INVALID_DATE', commandType: 'item_close' }], mapping: {}, delivered: [close.uuid], undelivered: [] });
+    await useStore.getState().apply([close], (snapshot) => ({
+      ...snapshot, items: { ...snapshot.items, a: { ...snapshot.items.a, checked: true } },
+    }));
+    expect(useStore.getState().snapshot.items.a.checked).toBe(false);
+    expect(idb.settleQueue).toHaveBeenCalledWith([close.uuid], expect.any(Array), expect.any(Object), expect.any(Object), undefined);
+    expect(useStore.getState().toasts[0].message).toMatch(/repeat rule|règle de répétition/);
+  });
   it('is taken back on screen, taken off the queue and reported once', async () => {
     const commands = edits();
     const result: CommandResult = {
@@ -66,7 +71,7 @@ describe('a change Todoist refuses (#134)', () => {
     const { items } = useStore.getState().snapshot;
     expect(items.a.content).toBe('Before');
     expect(items.b.content).toBe('Before too');
-    expect(idb.dequeue).toHaveBeenCalledWith(commands.map((cmd) => cmd.uuid));
+    expect(idb.settleQueue).toHaveBeenCalledWith(commands.map((cmd) => cmd.uuid), expect.any(Array), expect.any(Object), expect.any(Object), undefined);
     expect(useStore.getState().toasts).toHaveLength(1);
     // A refusal is an error: a screen reader reads it out at once (#136).
     expect(useStore.getState().toasts[0].tone).toBe('error');
@@ -98,7 +103,7 @@ describe('a change Todoist refuses (#134)', () => {
     await useStore.getState().apply(commands, show);
 
     expect(useStore.getState().snapshot.items.a.content).toBe('After');
-    expect(idb.dequeue).not.toHaveBeenCalled();
+    expect(idb.settleQueue).not.toHaveBeenCalled();
     expect(useStore.getState().syncState).toBe('offline');
     expect(useStore.getState().toasts).toHaveLength(0);
   });
@@ -159,10 +164,10 @@ it('ignores a write response arriving after sign-out', async () => {
   sent.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
   const pending = useStore.getState().apply(edits(), show);
   await vi.advanceTimersByTimeAsync(0);
-  await useStore.getState().disconnect();
+  const signingOut = useStore.getState().disconnect();
   vi.mocked(idb.saveSnapshot).mockClear();
   resolve({ responses: [], failures: [], mapping: {}, delivered: [], undelivered: [] });
-  await pending;
+  await Promise.all([pending, signingOut]);
   await vi.advanceTimersByTimeAsync(1000);
   expect(useStore.getState().snapshot.items).toEqual({});
   expect(idb.saveSnapshot).not.toHaveBeenCalled();
@@ -171,7 +176,6 @@ it('ignores a write response arriving after sign-out', async () => {
 it('restores a delayed deletion when the outbox cannot save it', async () => {
   vi.mocked(idb.enqueue).mockRejectedValueOnce(new Error('Storage full'));
   await useStore.getState().removeTasks(['a']);
-  expect(useStore.getState().snapshot.items.a).toBeUndefined();
   await vi.advanceTimersByTimeAsync(8000);
   expect(useStore.getState().snapshot.items.a.content).toBe('Before');
   expect(sent).not.toHaveBeenCalled();

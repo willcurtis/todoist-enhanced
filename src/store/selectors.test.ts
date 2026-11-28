@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { datedRoots, groupItems, projectTree, pullQuick, sortItems } from './selectors';
+import { datedRoots, groupItems, groupRoots, labelRoots, projectRanks, projectTree, pullQuick, sortItems } from './selectors';
 import { emptySnapshot, type Project, type Section, type Snapshot } from '@/domain/types';
 import { due, item } from '@/test/items';
 
@@ -227,9 +227,156 @@ describe('datedRoots (#1)', () => {
   });
 });
 
+describe('datedRoots grouped by an attribute (#405)', () => {
+  const snap = (items: ReturnType<typeof item>[]): Snapshot => ({ ...emptySnapshot(), items: Object.fromEntries(items.map((i) => [i.id, i])) });
+  const ids = (list: ReturnType<typeof item>[], group: Parameters<typeof datedRoots>[2]) => datedRoots(list, snap(list), group).map((i) => i.id);
+
+  it('lifts a P2 subtask due the same day as a P4 parent when grouped by priority', () => {
+    const parent = item({ id: 'p', priority: 1, due: due('2999-01-01') });
+    const a = item({ id: 'a', parent_id: 'p', priority: 3, due: due('2999-01-01') });
+    expect(ids([parent, a], 'priority')).toEqual(['p', 'a']);
+  });
+
+  it('keeps it nested once when the priority is the same, or when nothing is grouped', () => {
+    const parent = item({ id: 'p', priority: 3, due: due('2999-01-01') });
+    const same = item({ id: 'a', parent_id: 'p', priority: 3, due: due('2999-01-01') });
+    const other = item({ id: 'b', parent_id: 'p', priority: 1, due: due('2999-01-01') });
+    expect(ids([parent, same], 'priority')).toEqual(['p']);
+    expect(ids([parent, other], 'none')).toEqual(['p']);
+  });
+
+  it('applies to project and tag groups too', () => {
+    const parent = item({ id: 'p', project_id: 'x', labels: ['a'], due: due('2999-01-01') });
+    const elsewhere = item({ id: 'a', parent_id: 'p', project_id: 'y', labels: ['a'], due: due('2999-01-01') });
+    const tagged = item({ id: 'b', parent_id: 'p', project_id: 'x', labels: ['b'], due: due('2999-01-01') });
+    const covered = item({ id: 'c', parent_id: 'p', project_id: 'x', labels: ['a'], due: due('2999-01-01') });
+    expect(ids([parent, elsewhere], 'project')).toEqual(['p', 'a']);
+    expect(ids([parent, tagged], 'label')).toEqual(['p', 'b']);
+    expect(ids([parent, covered], 'label')).toEqual(['p']);
+  });
+
+  it('lists a subtask tagged for the week on its own, under a parent dated today', () => {
+    const today = item({ id: 't', due: due(new Date().toISOString().slice(0, 10)) });
+    const week = item({ id: 'w', parent_id: 't', labels: ['week'] });
+    const plain = item({ id: 'x', parent_id: 't' });
+    expect(ids([today, week, plain], 'none')).toEqual(['t', 'w']);
+  });
+
+  it('puts every subtask away when Show subtasks is off', () => {
+    const top = item({ id: 'p', priority: 1, due: due('2999-01-01') });
+    const child = item({ id: 'c', parent_id: 'p', priority: 3, due: due('2999-01-01') });
+    expect(datedRoots([top, child], snap([top, child]), 'priority', { subtasks: false }).map((i) => i.id)).toEqual(['p']);
+  });
+
+  it('leaves an undated subtask under its parent', () => {
+    const parent = item({ id: 'p', priority: 1, due: due('2999-01-01') });
+    const a = item({ id: 'a', parent_id: 'p', priority: 4, due: null });
+    expect(ids([parent, a], 'priority')).toEqual(['p']);
+  });
+});
+
+describe('groupRoots (#405)', () => {
+  const ids = (list: ReturnType<typeof item>[], group: Parameters<typeof groupRoots>[1]) => groupRoots(list, group).map((i) => i.id);
+  const parent = item({ id: 'p', priority: 1, due: due('2999-01-01') });
+
+  it('lists a P2 subtask of a P1 task in its own group, and keeps it under its parent', () => {
+    const child = item({ id: 'c', parent_id: 'p', priority: 3, due: due('2999-01-01') });
+    expect(ids([parent, child], 'priority')).toEqual(['p', 'c']);
+    expect(ids([parent, child], 'none')).toEqual(['p']);
+  });
+
+  it('lists a subtask on its own day when its parent is on another', () => {
+    const child = item({ id: 'c', parent_id: 'p', due: due('2999-01-05') });
+    expect(ids([parent, child], 'day')).toEqual(['p', 'c']);
+    expect(ids([parent, item({ id: 'd', parent_id: 'p', due: due('2999-01-01') })], 'day')).toEqual(['p']);
+  });
+});
+
+describe('labelRoots (#402)', () => {
+  const snap = (items: ReturnType<typeof item>[]): Snapshot => ({ ...emptySnapshot(), items: Object.fromEntries(items.map((i) => [i.id, i])) });
+  const name = '📅 Réunion équipe';
+
+  it('lists a tagged subtask whose parent is not tagged', () => {
+    const parent = item({ id: 'p' });
+    const a = item({ id: 'a', parent_id: 'p', labels: [name] });
+    expect(labelRoots([parent, a], name, snap([parent, a])).map((i) => i.id)).toEqual(['a']);
+  });
+
+  it('lists a task nested under a tagged parent once, under the parent', () => {
+    const parent = item({ id: 'p', labels: [name] });
+    const a = item({ id: 'a', parent_id: 'p', labels: [name] });
+    expect(labelRoots([parent, a], name, snap([parent, a])).map((i) => i.id)).toEqual(['p']);
+  });
+});
+
+describe('the tie between projects follows the sidebar (#407)', () => {
+  const spaces: Snapshot = {
+    ...emptySnapshot(),
+    projects: { mine: project('mine', 1), team: project('team', 1, { workspace_id: 'w1' }) },
+    workspaces: { w1: { id: 'w1', name: 'Studio' } },
+  };
+
+  it('puts a space above My projects when the sidebar does', () => {
+    const tied = [item({ id: 'a', project_id: 'mine' }), item({ id: 'b', project_id: 'team' })];
+    const order = (workspaces: string[]) => sortItems(tied, 'smart', () => [], 'day', spaces, true, workspaces).map((i) => i.id);
+    expect(order([])).toEqual(['a', 'b']);
+    expect(order(['w1', 'personal'])).toEqual(['b', 'a']);
+    expect(projectRanks(spaces, ['w1', 'personal']).get('team')).toBeLessThan(projectRanks(spaces, ['w1', 'personal']).get('mine')!);
+  });
+});
+
 describe('projectTree keeps empty spaces (#13)', () => {
   it('shows a workspace with no project, and the personal space with none', () => {
     const tree = projectTree({ ...emptySnapshot(), workspaces: { w1: { id: 'w1', name: 'Studio' } } });
     expect(tree.map((g) => [g.workspaceId, g.roots.length])).toEqual([[null, 0], ['w1', 0]]);
+  });
+});
+
+
+describe('native team folder hierarchy', () => {
+  it('nests projects using folder_id, keeps empty folders and preserves personal project nesting', () => {
+    const data = { ...snapshot, workspaces: { team: { id: 'team', name: 'Team' } },
+      folders: { native: { id: 'native', name: 'Native', workspace_id: 'team', child_order: 1 }, empty: { id: 'empty', name: 'Empty', workspace_id: 'team', child_order: 2 } },
+      projects: { ...snapshot.projects, child: project('child', 1, { workspace_id: 'team', folder_id: 'native' }), loose: project('loose', 3, { workspace_id: 'team' }) } };
+    const tree = projectTree(data);
+    const team = tree.find((g) => g.workspaceId === 'team')!;
+    expect(team.roots.map((n) => n.project.id)).toEqual(['native', 'empty', 'loose']);
+    expect(team.roots[0].nativeFolder).toBe(true);
+    expect(team.roots[0].children.map((n) => n.project.id)).toEqual(['child']);
+    expect(tree[0].roots.find((n) => n.project.id === 'folder')?.children[0].project.id).toBe('site');
+  });
+});
+
+describe('filter date grouping', () => {
+  it('puts past dates and deadline-only tasks in one Overdue group before upcoming days', () => {
+    const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1);
+    const format = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    const groups = groupItems([
+      item({ id: 'future', due: due(format(tomorrow)) }),
+      item({ id: 'old', due: due('2020-01-01') }),
+      item({ id: 'older', due: due('2019-01-01') }),
+      item({ id: 'deadline-only', due: null, deadline: { date: '2020-02-01', lang: 'en' } }),
+      item({ id: 'undated', due: null }),
+    ], 'day', snapshot, { ...labels, overdue: 'Overdue', day: (date) => date ? format(date) : 'No date' });
+    expect(groups.map((group) => group.key)).toEqual(['overdue', 'none', format(tomorrow)]);
+    expect(groups[0].items.map((task) => task.id)).toEqual(['old', 'older', 'deadline-only']);
+    expect(groups[2].title).toBe(format(tomorrow));
+  });
+});
+
+describe('date group titles', () => {
+  it('names each group at its own grain, with undated tasks first', () => {
+    const named = { ...labels, day: (date: Date | null) => date ? `day ${date.getDate()}` : 'No date', month: (date: Date) => `month ${date.getMonth() + 1}`, year: (date: Date) => `year ${date.getFullYear()}` };
+    const items = [item({ id: 'a', due: due('2031-05-02') }), item({ id: 'b', due: due('2031-05-09') }), item({ id: 'c', due: null })];
+    expect(groupItems(items, 'day', snapshot, named).map((g) => g.title)).toEqual(['No date', 'day 2', 'day 9']);
+    expect(groupItems(items, 'month', snapshot, named).map((g) => g.title)).toEqual(['No date', 'month 5']);
+    expect(groupItems(items, 'year', snapshot, named).map((g) => g.title)).toEqual(['No date', 'year 2031']);
+  });
+});
+
+describe('alphabetical sort', () => {
+  it('reads an uncompletable task by the title it shows, not by its "* " marker', () => {
+    const list = [item({ id: 'u', content: '* U header' }), item({ id: 't2', content: 'T two' }), item({ id: 't1', content: 'T one' })];
+    expect(sortItems(list, 'alphabetical', () => []).map((i) => i.id)).toEqual(['t1', 't2', 'u']);
   });
 });

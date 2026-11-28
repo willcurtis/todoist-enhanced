@@ -9,7 +9,7 @@ Forked from [Enhanced for Todoist](https://github.com/julesvbertolino/todoist-en
 
 ![The Tech Shed planner with demo data](docs/screenshots/planner.png)
 
-See [fork notes and validation](docs/FORK.md) for scope and the known upstream browser-test failure.
+See [fork notes and validation](docs/FORK.md) for scope and the known upstream browser-test limitations.
 
 ## Run locally
 
@@ -44,10 +44,14 @@ npx playwright install chromium
 npm run e2e
 ```
 
+## Current upstream version
+
+Updated to upstream **v2.40.0** (28 November 2026), with monthly planning, Pomodoro, saved views, improved mobile layouts, and sync/performance improvements. See [upgrade and validation notes](docs/FORK.md).
+
 ## Fork changes
 
 - The Tech Shed name, supplied logo, green/charcoal theme, app icons and project links.
-- Failed outbox writes report an error without presenting an edit as safely queued.
+- Failed outbox writes roll back the optimistic edit and report an error.
 - Sign-out cancels delayed persistence and ignores stale sync/write responses.
 - OAuth exchange and refresh have deadlines covering response bodies; refresh can be retried after a timeout.
 - Feedback goes to this fork. Upstream recruitment, donation prompts and desktop download promotion are removed from active UI.

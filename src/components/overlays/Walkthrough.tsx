@@ -1,5 +1,6 @@
 import { canStoreDurations } from '@/domain/estimates';
 import { useEffect, useRef, useState } from 'react';
+import { PomodoroDisplayChoice } from '../PomodoroDisplayChoice';
 import { Overlay } from './Overlay';
 import { Icon, type IconName } from '../Icon';
 import {
@@ -7,8 +8,10 @@ import {
 } from '../Choosers';
 import { DetailsEditor } from '../DetailsEditor';
 import { SidebarNavEditor } from '../SidebarNavEditor';
+import { isUntouchedSidebarNav, startingSidebarNav } from '@/domain/sidebar';
 import { WorkspacePreview, type PreviewStage } from '../WorkspacePreview';
 import { useT } from '@/hooks/useT';
+import { usePhoneBehaviour } from '@/hooks/useTouchLayout';
 import { useStore } from '@/store/store';
 import { TASK_OPENS } from '@/store/prefs';
 import { markOnboarded } from '@/domain/onboarding';
@@ -49,13 +52,23 @@ export function Walkthrough({
   open, onDone, onTour,
 }: { open: boolean; onDone: () => void; onTour: () => void }) {
   const { t, locale } = useT();
+  const phone = usePhoneBehaviour();
   const prefs = useStore((s) => s.prefs);
+  const demo = useStore((s) => s.demo);
   const setPrefs = useStore((s) => s.setPrefs);
   const user = useStore((s) => s.snapshot.user);
   const [step, setStep] = useState(0);
   const [motion, setMotion] = useState<'enter' | 'forward' | 'back'>('enter');
   const previous = useRef(0);
   const current = STEPS[step];
+  /* Someone who went through the content step has been offered the Pomodoro choice. */
+  useEffect(() => {
+    if (open && current.id === 'content' && !prefs.pomodoroAsked) setPrefs({ pomodoroAsked: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, current.id]);
+  /* Each step opens at its top: on a phone the picture and the choices are one scroll. */
+  const track = useRef<HTMLDivElement>(null);
+  useEffect(() => { track.current?.scrollTo({ top: 0 }); }, [current.id]);
   const pos = current.id === 'content' ? 'b' : 'a';
   const karma = karmaStanding(user?.karma);
   const avatar = avatarUrl(user);
@@ -65,6 +78,13 @@ export function Walkthrough({
 
   // Replaying it starts from the first screen, with what is chosen now.
   useEffect(() => { if (open) { setStep(0); previous.current = 0; setMotion('enter'); } }, [open]);
+
+  /* Only Inbox, Anytime this week and month, Upcoming and Someday start switched on (#413). Someone who already
+     arranged the navigation keeps their choices when replaying the setup. */
+  useEffect(() => {
+    if (open && isUntouchedSidebarNav(prefs.sidebarNav)) setPrefs({ sidebarNav: startingSidebarNav() });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   const [leaving, setLeaving] = useState(false);
   /* A scene leaves quickly and the next one rises; two that share a picture
@@ -89,13 +109,19 @@ export function Walkthrough({
     markOnboarded(user?.id);
     // With the settings too, so the account's other browsers know.
     setPrefs({
-      onboarded: true,
-      setupDone: true,
+      ...(demo ? {} : { onboarded: true, setupDone: true }),
       estimateStorage: prefs.estimateStorage === 'duration' && canStoreDurations(user) ? 'duration' : 'tag',
     });
     go(0, true);
     onDone();
     if (tour) onTour();
+  };
+
+  const skipSetup = () => {
+    markOnboarded(user?.id);
+    if (!demo) setPrefs({ onboarded: true, setupDone: true });
+    go(0, true);
+    onDone();
   };
 
   const title = current.id === 'end'
@@ -157,14 +183,22 @@ export function Walkthrough({
             <button className="btn primary lg setup-go" onClick={() => go(1)}>
               {t('setup.continue')}
             </button>
+            <button className="setup-skiplink" onClick={skipSetup}>{t('setup.skipSetup')}</button>
           </div>
         ) : current.id === 'end' ? (
           <div className="setup-welcome setup-end">
             <h2 className="setup-name">{title}</h2>
             <p className="setup-lead">{hint}</p>
             <div className="setup-endactions">
-              <button className="btn primary lg" onClick={() => finish(true)}>{t('setup.end.tour')}</button>
-              <button className="setup-skiplink" onClick={() => finish(false)}>{t('setup.end.skip')}</button>
+              {/* No tour on a phone: it points at a desktop layout that is not there. */}
+              {phone ? (
+                <button className="btn primary lg" onClick={() => finish(false)}>{t('setup.end.start')}</button>
+              ) : (
+                <>
+                  <button className="btn primary lg" onClick={() => finish(true)}>{t('setup.end.tour')}</button>
+                  <button className="setup-skiplink" onClick={() => finish(false)}>{t('setup.end.skip')}</button>
+                </>
+              )}
             </div>
           </div>
         ) : (
@@ -195,7 +229,7 @@ export function Walkthrough({
               /* The sidebar and the content are one scene: the picture slides
                  across while the controls beside it change. */
               <div className="setup-view" data-motion={motion}>
-                <div className="setup-track" data-pos={pos}>
+                <div className="setup-track" data-pos={pos} ref={track}>
                   <div className="setup-controls a" {...inertWhen(current.id !== 'sidebar')}>
                     <div className="setup-stack">
                     <div>
@@ -263,6 +297,11 @@ export function Walkthrough({
                       </div>
                     </div>
                     <div>
+                      <h3>{t('pomodoro.setupTitle')}</h3>
+                      <p className="setup-hint">{t('pomodoro.intro')}</p>
+                      <PomodoroDisplayChoice value={prefs.pomodoroDisplay} onChange={(pomodoroDisplay) => setPrefs({ pomodoroDisplay, pomodoroAsked: true })} />
+                    </div>
+                    <div>
                       <h3>{t('setup.estimates.title')}</h3>
                       <EstimateStorageChoice
                         value={prefs.estimateStorage}
@@ -310,6 +349,10 @@ export function Walkthrough({
             )}
 
             <footer className="setup-foot">
+              {/* Written out, not only a tooltip: a finger never sees a title. */}
+              {current.id === 'content' && mustChooseStorage && (
+                <p className="setup-hint" role="status">{t('setup.estimates.required')}</p>
+              )}
               <div className="setup-actions">
                 <button className="btn soft" onClick={() => go(step - 1)}>
                   {t('review.back')}

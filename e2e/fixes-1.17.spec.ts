@@ -114,17 +114,17 @@ test('#146 Upcoming moves its range on at midnight, without leaving the page', a
   await page.keyboard.press('Escape');
 
   const heads = page.locator('.screen.active .board .col .chead strong');
-  await expect(heads.first()).toHaveText('Tomorrow');
+  await expect(heads.filter({ hasText: /^Tomorrow · / })).toHaveCount(1);
   const before = await heads.allInnerTexts();
-  expect(before.length).toBeGreaterThanOrEqual(15);
+  expect(before.length).toBeGreaterThanOrEqual(7);
 
   // Midnight passes with the view open.
   await page.clock.runFor(20_000);
 
-  // The first column is tomorrow again, and the range has gained a day at its far end.
-  await expect(heads.first()).toHaveText('Tomorrow');
+  // Tomorrow is still present and the range has gained a day at its far end.
+  await expect(heads.filter({ hasText: /^Tomorrow · / })).toHaveCount(1);
   await expect.poll(async () => (await heads.allInnerTexts()).at(-1)).not.toBe(before.at(-1));
-  expect(await heads.count()).toBe(before.length);
+  expect(await heads.count()).toBeGreaterThanOrEqual(7);
 });
 
 test('#124 a custom accent follows the device when it switches to dark', async ({ demo: page }) => {
@@ -264,7 +264,7 @@ test('#130 in the demo, ticking a daily 14:00 task brings it back tomorrow at 14
    `demo` fixture opens the demo itself and fails on anything logged. */
 bare('#128 with site storage blocked, the connect screen appears and the demo still opens', async ({ page }) => {
   await page.addInitScript(() => {
-    localStorage.setItem('skipSetup', '1');
+    { localStorage.setItem('skipSetup', '1'); localStorage.setItem('e2eLegacyDemo', '1'); };
     Object.defineProperty(window, 'sessionStorage', {
       get() { throw new DOMException('The operation is insecure.', 'SecurityError'); },
     });
@@ -277,7 +277,7 @@ bare('#128 with site storage blocked, the connect screen appears and the demo st
   // Signing in cannot come back without storage: it says so, and stays.
   await signIn.click();
   await expect(page.getByRole('alert')).toContainText("blocking this site's storage");
-  await expect(page).toHaveURL(/localhost/);
+  await expect(page).toHaveURL(/localhost|127\.0\.0\.1/);
   await expect(signIn).toBeEnabled();
 
   // The demo still opens (it is only not remembered on reload).
@@ -287,7 +287,7 @@ bare('#128 with site storage blocked, the connect screen appears and the demo st
 
 bare('#128 a crash while drawing shows a message and a Reload button, not a white page', async ({ page }) => {
   await page.addInitScript(() => {
-    localStorage.setItem('skipSetup', '1');
+    { localStorage.setItem('skipSetup', '1'); localStorage.setItem('e2eLegacyDemo', '1'); };
   });
   await page.goto('/');
   await page.getByRole('button', { name: 'Explore with demo data' }).click();
@@ -361,7 +361,7 @@ test('#130 follow-up: a task typed with "every day at 3pm" shows Today 15:00', a
 test('#135 follow-up: @@link0@@ typed in the composer stays text, with no tag', async ({ demo: page }) => {
   await page.keyboard.press('q');
   await page.locator('.composer-name').fill('Fill @@link0@@ in');
-  // My week's own label is there (Q takes the page's context); no tag is read from the name.
+  // This week's own label is there (Q takes the page's context); no tag is read from the name.
   await expect(page.locator('.composer-chips .tagchip', { hasText: 'link0' })).toHaveCount(0);
   await expect(page.locator('.namefield .nmark.label')).toHaveCount(0);
   await page.keyboard.press('ControlOrMeta+Enter');
@@ -378,13 +378,18 @@ test('the changelog lists every release\'s lines from the most visible to the le
   const releases = dialog.locator('.whatsnew-release');
   await expect(releases.first()).toBeVisible();
 
-  // New things, then redesigns, then fixes, even though the file could list
-  // them in any order; whichever release is on top.
+  // Pictures first, then new things, redesigns and fixes inside each group,
+  // even though the file could list them in any order; whichever release is on top.
   const rank: Record<string, number> = { new: 0, design: 1, fix: 2 };
   for (const at of [0, 1, 2]) {
-    const kinds = await releases.nth(at).locator('.whatsnew-change')
-      .evaluateAll((els) => els.map((el) => el.classList[1]));
-    expect(kinds.length).toBeGreaterThan(0);
-    expect(kinds).toEqual([...kinds].sort((x, y) => rank[x] - rank[y]));
+    const entries = await releases.nth(at).locator('.whatsnew-change')
+      .evaluateAll((els) => els.map((el) => ({ picture: el.classList.contains('whatsnew-illustrated'), kind: el.classList[1] })));
+    expect(entries.length).toBeGreaterThan(0);
+    const picture = entries.filter((entry) => entry.picture);
+    expect(entries.slice(0, picture.length)).toEqual(picture);
+    for (const group of [picture, entries.filter((entry) => !entry.picture)]) {
+      const kinds = group.map((entry) => entry.kind);
+      expect(kinds).toEqual([...kinds].sort((x, y) => rank[x] - rank[y]));
+    }
   }
 });

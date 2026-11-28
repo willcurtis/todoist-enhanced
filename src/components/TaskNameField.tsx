@@ -12,8 +12,11 @@ import {
 import { useStore } from '@/store/store';
 import { useT } from '@/hooks/useT';
 import type { Snapshot } from '@/domain/types';
+import { PersonAvatar } from './PersonAvatar';
 import { bySectionOrder } from '@/domain/orderKey';
 import { splitPastedList } from '@/domain/pastedList';
+import { linkSelection } from '@/domain/editorInput';
+import { isLinkUrl } from '@/domain/markdown';
 
 /** A name with its spaces, case and accents set aside, as the parser reads it. */
 const squash = (text: string): string =>
@@ -22,14 +25,17 @@ const squash = (text: string): string =>
 /** The `@tag` or `#project` the caret is currently inside, if any. */
 function tokenAtCaret(
   value: string, caret: number,
-): { sigil: '@' | '#'; query: string; start: number } | null {
+  withPeople = false,
+): { sigil: '@' | '#' | '+'; query: string; start: number } | null {
   const before = value.slice(0, caret);
   /* A project's name can hold any character but a space (#102); a tag's
-     keeps to letters, digits, `_` and `-`, as the parser reads it. */
-  const match = before.match(/(^|\s)(#)(\S*)$/u) ?? before.match(/(^|\s)(@)([\p{L}\p{N}_/-]*)$/u);
+     keeps to letters, digits, emoji, `_` and `-`, as the parser reads it. */
+  const match = before.match(/(^|\s)(#)(\S*)$/u)
+    ?? (withPeople ? before.match(/(^|\s)(\+)([\p{L}\p{N}_.-]*)$/u) : null)
+    ?? before.match(/(^|\s)(@)((?:[\p{L}\p{N}\p{Extended_Pictographic}_/-]|\u200d|\ufe0f)*)$/u);
   if (!match) return null;
   return {
-    sigil: match[2] as '@' | '#',
+    sigil: match[2] as '@' | '#' | '+',
     query: match[3].toLowerCase(),
     start: caret - match[3].length - 1,
   };
@@ -77,6 +83,7 @@ interface TaskNameFieldProps {
   fieldClassName?: string;
   /** Called when the field loses the caret, for a title that saves on blur. */
   onBlur?: () => void;
+  onFocus?: () => void;
   /** Escape, when no list is open: for a field whose edit can be abandoned. */
   onCancel?: () => void;
   /** The field's own element, for a caller that has to focus or release it. */
@@ -97,6 +104,11 @@ interface TaskNameFieldProps {
    * and, at most, an estimate.
    */
   estimateOnly?: boolean;
+  /**
+   * Who a task can be given to, for `+name`: asked with the project the name
+   * has settled on. Left out, `+` is an ordinary character and opens nothing.
+   */
+  peopleOf?: (projectId: string | null) => Array<{ id: string; name: string }>;
   /** Whether the field takes the caret when it appears. Defaults to the single-line field doing so. */
   autoFocus?: boolean;
   /** The readings turned down so far, as positions in `value`. */
@@ -128,10 +140,10 @@ interface TaskNameFieldProps {
  */
 export function TaskNameField({
   value, onChange, onSubmit, placeholder, ariaLabel, snapshot, naturalDates,
-  refusals, onRefusals, multiline = false, fieldClassName, onBlur, onCancel, fieldRef, onPasteList,
-  estimateOnly = false, autoFocus,
+  refusals, onRefusals, multiline = false, fieldClassName, onBlur, onFocus, onCancel, fieldRef, onPasteList,
+  estimateOnly = false, autoFocus, peopleOf,
 }: TaskNameFieldProps) {
-  const { t } = useT();
+  const { t, locale } = useT();
   const createLabel = useStore((s) => s.createLabel);
   const dateFormat = useStore((s) => s.prefs.dateFormat);
   const inputRef = useRef<(HTMLInputElement & HTMLTextAreaElement) | null>(null);
@@ -139,7 +151,7 @@ export function TaskNameField({
   const [caret, setCaret] = useState(0);
   const [pick, setPick] = useState(0);
 
-  const read = parseShorthand(value, snapshot, naturalDates, refusals, dateFormat);
+  const read = parseShorthand(value, snapshot, naturalDates, refusals, dateFormat, peopleOf, undefined, locale);
   const tail = estimateOnly ? trailingEstimate(value) : null;
   const ranges = estimateOnly
     ? (tail ? [{ start: tail.start, end: tail.end, kind: 'duration' as const }] : [])
@@ -147,7 +159,7 @@ export function TaskNameField({
   /* The word whose list Escape put away: it stays away until the text changes,
      however often the caret is read again. */
   const [dismissed, setDismissed] = useState<{ value: string; start: number } | null>(null);
-  const found = estimateOnly ? null : tokenAtCaret(value, caret);
+  const found = estimateOnly ? null : tokenAtCaret(value, caret, !!peopleOf);
   const token = found && dismissed && dismissed.value === value && dismissed.start === found.start ? null : found;
 
   /**
@@ -162,7 +174,7 @@ export function TaskNameField({
    */
   const live = refusals.filter((refusal) => {
     const without = refusals.filter((other) => other !== refusal);
-    return parseShorthand(value, snapshot, naturalDates, without, dateFormat).ranges.some(
+    return parseShorthand(value, snapshot, naturalDates, without, dateFormat, peopleOf, undefined, locale).ranges.some(
       (mark) => mark.start === refusal.start && mark.end === refusal.end,
     );
   });
@@ -259,6 +271,25 @@ export function TaskNameField({
 
       return [...withSections, ...elsewhere].slice(0, 60);
     }
+    if (token.sigil === '+') {
+      const everyone = peopleOf ? peopleOf(read.projectId) : [];
+      return everyone
+        .filter((person) => squash(person.name).includes(squash(token.query)))
+        .slice(0, 8)
+        .map((person) => ({
+          id: person.id,
+          /* The first name when it says who, the whole name run together
+             when two people share it. */
+          name: everyone.filter((o) => squash(o.name.split(/\s+/)[0]) === squash(person.name.split(/\s+/)[0])).length > 1
+            ? person.name.replace(/\s+/g, '') : person.name.split(/\s+/)[0],
+          label: person.name,
+          hint: undefined as string | undefined,
+          color: 'charcoal',
+          sigil: '+' as const,
+          isNew: false,
+          personId: person.id as string | undefined,
+        }));
+    }
     const known = Object.values(snapshot.labels)
       .filter((l) => !l.is_deleted && !l.name.startsWith('est-'))
       .filter((l) => l.name.toLowerCase().includes(token.query))
@@ -338,7 +369,17 @@ export function TaskNameField({
     sync();
     input.addEventListener('scroll', sync);
     return () => input.removeEventListener('scroll', sync);
-  }, [value]);
+  }, [multiline]);
+
+  /* A wrapping field is given its text here rather than through React's
+     `value`: React also rewrites a textarea's text node on every change, and
+     on a long list that one change restyles thousands of rows behind the
+     field, about 25 ms a letter (#366). Written only when it differs, as React
+     does, so the caret and the undo history stay where they are. */
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (multiline && el && el.value !== value) el.value = value;
+  });
 
   /* A wrapping field is exactly as tall as its text, so the mirror behind it —
      which is the height of the box — cannot end up a line short. */
@@ -410,6 +451,11 @@ export function TaskNameField({
     right: isMark(at) && isGap(at + 1) && isMark(at + 2),
   }));
 
+  /* With a link in the name, the mirror draws the letters (the field's own are
+     made see-through, same metrics) so the Markdown around the label can be
+     drawn faint: `[Daily review](https://…)` reads as an underlined label. */
+  const hasLink = pieces.some((piece) => piece.kind === 'link' && !piece.refused);
+
   const track = (el: HTMLInputElement) => setCaret(el.selectionStart ?? el.value.length);
 
   /**
@@ -430,7 +476,7 @@ export function TaskNameField({
   };
 
   return (
-    <div className={`namefield${multiline ? ' multiline' : ''}`}>
+    <div className={`namefield${multiline ? ' multiline' : ''}${hasLink ? ' has-link' : ''}`}>
       <div className="namemirror" ref={mirrorRef} aria-hidden="true">
         {pieces.map((piece, index) =>
           piece.kind && !piece.refused
@@ -443,7 +489,7 @@ export function TaskNameField({
                    falls through to the accent the stylesheet gives it. */
                 style={piece.tone ? ({ '--mark': piece.tone } as React.CSSProperties) : undefined}
               >
-                {piece.text}
+                {piece.kind === 'link' ? linkParts(piece.text) : piece.text}
               </mark>
             )
             : <span key={index}>{piece.text}</span>,
@@ -464,13 +510,45 @@ export function TaskNameField({
         autoFocus: autoFocus ?? !multiline,
         rows: multiline ? 1 : undefined,
         onBlur,
-        value,
-        onPaste: onPasteList && ((e: ClipboardEvent<HTMLInputElement>) => {
+        onFocus,
+        value: multiline ? undefined : value,
+        onPaste: (e: ClipboardEvent<HTMLInputElement>) => {
+          const field = e.currentTarget;
           const text = e.clipboardData.getData('text/plain');
+          const html = e.clipboardData.getData('text/html');
+          if (html && !/\[[^\]]+\]\([^)]+\)/.test(text)) {
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            let cursor = 0;
+            let result = '';
+            for (const anchor of doc.querySelectorAll('a[href]')) {
+              const label = anchor.textContent ?? '';
+              const href = anchor.getAttribute('href') ?? '';
+              const at = label ? text.indexOf(label, cursor) : -1;
+              if (at < 0 || !isLinkUrl(href)) continue;
+              result += text.slice(cursor, at) + `[${label.replace(/\[/g, '\\[').replace(/\]/g, '\\]')}](${href.replace(/\)/g, '%29')})`;
+              cursor = at + label.length;
+            }
+            if (cursor) {
+              const pasted = (result + text.slice(cursor)).replace(/\r?\n/g, ' ');
+              const from = field.selectionStart ?? 0;
+              const to = field.selectionEnd ?? from;
+              e.preventDefault();
+              onChange(value.slice(0, from) + pasted + value.slice(to));
+              requestAnimationFrame(() => field.setSelectionRange(from + pasted.length, from + pasted.length));
+              return;
+            }
+          }
+          const link = linkSelection(value, field.selectionStart ?? 0, field.selectionEnd ?? 0, text);
+          if (link) {
+            e.preventDefault();
+            onChange(link.value);
+            requestAnimationFrame(() => field.setSelectionRange(link.caret, link.caret));
+            return;
+          }
+          if (!onPasteList) return;
           const lines = splitPastedList(text);
           if (!lines) return;
           e.preventDefault();
-          const field = e.currentTarget;
           const from = field.selectionStart ?? value.length;
           const to = field.selectionEnd ?? from;
           onPasteList(lines, () => {
@@ -478,7 +556,7 @@ export function TaskNameField({
             const flat = text.split(/\r\n|\r|\n/).map((line) => line.trim()).filter(Boolean).join(' ');
             onChange(value.slice(0, from) + flat + value.slice(to));
           });
-        }),
+        },
         onChange: (e: ChangeEvent<HTMLInputElement>) => {
           /* The refusals are positions in the text being edited, so they move
              with it before anything is read from it again. */
@@ -574,7 +652,7 @@ export function TaskNameField({
             <Icon name="search" size="sm" />
             {token.query
               ? <span className="namepicker-query">{token.sigil}{token.query}</span>
-              : <span className="namepicker-placeholder">{t(token.sigil === '#' ? 'composer.searchProjects' : 'composer.searchTags')}</span>}
+              : <span className="namepicker-placeholder">{t(token.sigil === '#' ? 'composer.searchProjects' : token.sigil === '+' ? 'composer.searchPeople' : 'composer.searchTags')}</span>}
           </div>
           {options.map((option, index) => (
             <button
@@ -585,7 +663,9 @@ export function TaskNameField({
               onMouseDown={(e) => { e.preventDefault(); choose(option.name, option.isNew); }}
               onMouseEnter={() => setPick(index)}
             >
-              {option.hint
+              {'personId' in option && option.personId
+                ? <PersonAvatar id={option.personId} decorative />
+                : option.hint
                 ? <Icon name="section" size="sm" className="taglabel" style={markerStyle(option.color, false)} />
                 : option.sigil === '#'
                   ? <span className="hash" style={markerStyle(option.color)}>#</span>
@@ -599,5 +679,18 @@ export function TaskNameField({
         document.body,
       )}
     </div>
+  );
+}
+
+/** `[label](address)` as the label with the brackets and the address set apart, so CSS can quieten them. */
+function linkParts(text: string) {
+  const bracketed = /^\[([^\]]*)\](\([^)]*\))$/.exec(text);
+  if (!bracketed) return text;
+  return (
+    <>
+      <span className="nsyntax">[</span>
+      <span className="nlabel">{bracketed[1]}</span>
+      <span className="nsyntax">]{bracketed[2]}</span>
+    </>
   );
 }

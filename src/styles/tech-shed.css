@@ -13,10 +13,6 @@
 /* Green is deliberately bright: the sign-in pitch needs dark ink. */
 .signin-bubble h2, .signin-checks { color:#00140d; }
 .signin-check { background:#00140d; color:#36f9b0; }
-@media(max-width:720px) {
-  .ghead { flex-wrap:wrap; }
-  .ghead .gactions { position:static; margin:0; padding:0 0 6px 22px; flex-basis:100%; }
-}
 
 /* Keep the theme shortcut reachable in the sidebar and phone toolbar. */
 .theme-toggle { flex-shrink:0; }

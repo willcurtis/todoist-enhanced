@@ -1,6 +1,6 @@
 import { differenceInCalendarDays, format, startOfDay, subDays } from 'date-fns';
 import type { CompletedItem, Item, Snapshot } from './types';
-import { ESTIMATE_PREFIX, toDisplayPriority } from './types';
+import { ESTIMATE_PREFIX, isUncompletable, toDisplayPriority } from './types';
 import { estimateOf } from './estimates';
 import { bucketKey, bucketsOf, type Grain, type Range } from './periods';
 
@@ -103,12 +103,20 @@ function streaks(days: Set<string>, now: Date): { current: number; longest: numb
   return { current, longest };
 }
 
+/** Ignore a completion when its still-open task is now a standing item. */
+export function isCountableCompletion(item: CompletedItem, snapshot: Snapshot): boolean {
+  const current = snapshot.items[item.task_id ?? item.id];
+  return !isUncompletable(item) && (!current || !isUncompletable(current));
+}
+
 export function summariseInsights(
   completed: CompletedItem[],
   openTasks: Item[],
   snapshot: Snapshot,
   now = new Date(),
 ): InsightsSummary {
+  completed = completed.filter((item) => isCountableCompletion(item, snapshot));
+  openTasks = openTasks.filter((item) => !isUncompletable(item));
   const dayCounts = new Map<string, number>();
   const hourCounts = new Array<number>(24).fill(0);
   const projectCounts = new Map<string, number>();
@@ -191,4 +199,41 @@ export function completionBuckets(
     const key = bucketKey(at, grain);
     return { at, key, value: counts.get(key) ?? 0 };
   });
+}
+
+/** What a project page shows as its totals, matching what Todoist counts (#239). */
+export interface ProjectProgress {
+  completed: number;
+  active: number;
+  /** Share of the project's tasks already done, as a whole percentage. */
+  percentage: number;
+}
+
+/**
+ * A project's progress over its whole life.
+ *
+ * `completedTotal` is every completed task of the project, subtasks included,
+ * recurring tasks never (see `useProjectCompletedCount`). `active` is every open
+ * task of the project, subtasks included. Both as Todoist's project Insights
+ * count them, so the percentage is theirs too. Until the count has loaded
+ * there is no figure: a guessed zero would read as "0%".
+ */
+export function projectProgress(completedTotal: number | undefined, open: Item[]): ProjectProgress | null {
+  if (completedTotal === undefined) return null;
+  const active = open.filter((item) => !isUncompletable(item)).length;
+  const total = completedTotal + active;
+  return { completed: completedTotal, active, percentage: total > 0 ? Math.round((completedTotal / total) * 100) : 0 };
+}
+
+/**
+ * Completed tasks, each once: a task completed, reopened and completed again
+ * is one task, as Todoist counts it.
+ */
+export function completedTaskCount(items: Array<{ id: string; task_id?: string }>): number {
+  return new Set(items.map((item) => item.task_id ?? item.id)).size;
+}
+
+/** Completions on or after the first day of the user's calendar week. */
+export function completedSince(items: Array<{ completed_at: string }>, since: Date): number {
+  return items.filter((item) => new Date(item.completed_at) >= since).length;
 }

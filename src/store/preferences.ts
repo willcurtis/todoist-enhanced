@@ -1,11 +1,15 @@
+import { CursorGuard } from '@/api/pagination';
 /** The preferences, and the settings comment that carries them across devices. */
+import { latestSeenRelease, markReleaseSeen } from '@/domain/seenRelease';
 import { canStoreDurations } from '@/domain/estimates';
 import { request } from '@/api/client';
 import { command, type Command, deleteItem, newUuid } from '@/api/commands';
 import * as idb from '@/db/idb';
-import { setWeekLabel, type Note, type Snapshot } from '@/domain/types';
+import { leaseTurn } from '@/db/lease';
+import { mergePreferenceChanges } from '@/lib/mergeChanges';
+import { setMonthLabel, setWeekLabel, type Note, type Snapshot } from '@/domain/types';
 import { defaultSidebarNav } from '@/domain/sidebar';
-import { detectLocale } from '@/i18n';
+import { detectLocale, translate } from '@/i18n';
 import { buildDemoSnapshot } from '@/demo/demoData';
 import { defaultPreferences, hydratePreferences, viewPrefs as readViewPrefs, PREFERENCES_TASK_CONTENT, SETTINGS_COMMENT_MARKER, mergeSynced, readSettingsComment, settingsCommentContent, settingsCommentMatches, syncedPreferences, type Preferences } from './prefs';
 import { schedulePersist } from './helpers';
@@ -18,15 +22,6 @@ export const PREFS_KEY = 'preferences';
 export let preferencesWriteTimer: number | null = null;
 
 export let creatingPreferencesTask = false;
-let preferencesGeneration = 0;
-export function cancelPreferencesWrite() {
-  preferencesGeneration += 1;
-  if (preferencesWriteTimer) clearTimeout(preferencesWriteTimer);
-  preferencesWriteTimer = null;
-  tourSnapshotBackup = null;
-  tourPrefsBackup = null;
-  tourPrefsChanged = false;
-}
 
 export let tourSnapshotBackup: Snapshot | null = null;
 /** The account's own preferences, kept aside while the tour shows its own (#4). */
@@ -50,15 +45,91 @@ const tourPreferences = (prefs: Preferences): Preferences => ({
   showQuickGroup: true,
   weekLayout: 'unified',
   views: {},
+  projectViews: {},
 });
+
+/**
+ * When this device last changed a setting that has not reached the account yet.
+ *
+ * A setting changed and the app closed within the write's 300 ms, or changed
+ * while the settings were already being written, stayed on this device only.
+ * The next launch then read the account's older settings over it, and the
+ * setting jumped back. Kept on the device, so a relaunch knows that its own
+ * settings are newer than the account's and writes them instead of taking
+ * the account's.
+ */
+export const PREFS_DIRTY_KEY = 'preferences-dirty';
+const PREFS_BASE_KEY = 'preferences-dirty-base';
+let dirtySince: number | null = null;
+let dirtyBase: Preferences | null = null;
+/** Changes to the settings since launch: a write only clears the mark it saw. */
+let dirtyGeneration = 0;
+/** A change made here arrived while the settings were being written: write again after. */
+let writeAgain = false;
+let journalWrites: Promise<void> = Promise.resolve();
+
+function journalPreferenceChange(get: () => AppState, before: Preferences, after: Preferences): void {
+  const owner = get().snapshot.user?.id;
+  if (!get().connected || get().demo || !owner) return;
+  journalWrites = journalWrites.catch(() => undefined).then(() => idb.appendPreferenceChange(owner, before, after));
+  void journalWrites.catch(() => get().toast(translate(get().prefs.locale, 'sync.storageFailed'), undefined, { tone: 'error' }));
+}
+
+export async function loadPrefsDirty(): Promise<void> {
+  const stored = await idb.loadPrefs<number>(PREFS_DIRTY_KEY);
+  dirtySince = typeof stored === 'number' && Number.isFinite(stored) ? stored : null;
+  dirtyBase = dirtySince === null ? null : await idb.loadPrefs<Preferences>(PREFS_BASE_KEY);
+}
+
+export function prefsDirtySince(): number | null {
+  return dirtySince;
+}
+
+function markPrefsDirty(base?: Preferences) {
+  dirtyGeneration += 1;
+  if (dirtySince !== null) return;
+  dirtySince = Date.now();
+  dirtyBase = base ?? null;
+  if (dirtyBase) void idb.savePrefs(PREFS_BASE_KEY, dirtyBase);
+  void idb.savePrefs(PREFS_DIRTY_KEY, dirtySince);
+}
+
+export function clearPrefsDirty(generation?: number) {
+  if (generation !== undefined && generation !== dirtyGeneration) return;
+  if (dirtySince === null) return;
+  dirtySince = null;
+  dirtyBase = null;
+  void idb.savePrefs(PREFS_BASE_KEY, null);
+  void idb.savePrefs(PREFS_DIRTY_KEY, null);
+}
+
+/** For tests. */
+export function resetPrefsDirty() {
+  dirtySince = null; dirtyBase = null; dirtyGeneration = 0; writeAgain = false;
+  if (preferencesWriteTimer) { clearTimeout(preferencesWriteTimer); preferencesWriteTimer = null; }
+}
+
+export function cancelPreferencesWrite() {
+  if (preferencesWriteTimer) window.clearTimeout(preferencesWriteTimer);
+  preferencesWriteTimer = null;
+}
 
 export function schedulePreferencesWrite(get: () => AppState) {
   if (!get().connected || get().demo) return;
+  markPrefsDirty();
   if (preferencesWriteTimer) window.clearTimeout(preferencesWriteTimer);
   preferencesWriteTimer = window.setTimeout(() => {
     preferencesWriteTimer = null;
     void get().ensurePreferencesTask(true);
   }, 300);
+}
+
+/** The page is going away: a settings write still waiting its 300 ms goes now. */
+export function flushPreferencesWrite(get: () => AppState) {
+  if (!preferencesWriteTimer) return;
+  window.clearTimeout(preferencesWriteTimer);
+  preferencesWriteTimer = null;
+  void get().ensurePreferencesTask(true);
 }
 
 /** Every settings comment on the Inbox, the current one first. */
@@ -90,17 +161,40 @@ export function legacySettingsTask(snapshot: Snapshot) {
 export function remotePreferences(snapshot: Snapshot, local: Preferences): Preferences | null {
   const comment = settingsComments(snapshot)[0];
   const remote = comment ? readSettingsComment(comment.content) : null;
-  if (remote) return mergeSynced(local, remote, local.locale);
+  /* This device changed a setting the account has not received yet: its
+     settings are the newer ones, and they are written rather than replaced.
+     Settings written to the account after that change, from another device,
+     are newer still and win. */
+  if (remote && dirtySince !== null) {
+    if (dirtyBase) {
+      const fresh = mergeSynced(local, remote, local.locale);
+      const combined = mergePreferenceChanges(dirtyBase, local, fresh);
+      dirtyBase = fresh;
+      void idb.savePrefs(PREFS_BASE_KEY, fresh);
+      return combined;
+    }
+    if ((remote.savedAt ?? 0) < dirtySince) {
+      const seen = latestSeenRelease(snapshot.user?.id, local.seenVersion);
+      return seen !== local.seenVersion ? { ...local, seenVersion: seen } : null;
+    }
+    clearPrefsDirty();
+  }
+  if (remote) {
+    const merged = mergeSynced(local, remote, local.locale);
+    return { ...merged, seenVersion: latestSeenRelease(snapshot.user?.id, merged.seenVersion) };
+  }
   const legacy = legacySettingsTask(snapshot);
   if (legacy?.description.trim()) {
     try {
       const old = hydratePreferences(JSON.parse(legacy.description), local.locale);
-      return mergeSynced(local, syncedPreferences(old), local.locale);
+      const merged = mergeSynced(local, syncedPreferences(old), local.locale);
+      return { ...merged, seenVersion: latestSeenRelease(snapshot.user?.id, merged.seenVersion) };
     } catch {
       return null;
     }
   }
-  return null;
+  const seen = latestSeenRelease(snapshot.user?.id, local.seenVersion);
+  return seen !== local.seenVersion ? { ...local, seenVersion: seen } : null;
 }
 
 /**
@@ -136,11 +230,13 @@ export async function fetchSettingsComments(inbox: string): Promise<Note[] | nul
   try {
     const found: Note[] = [];
     let cursor: string | undefined;
+    const guard = new CursorGuard();
     do {
       const page = await request<{ results: Note[]; next_cursor?: string | null }>(
         '/comments', { query: { project_id: inbox, limit: 100, cursor } },
       );
       found.push(...page.results.filter((note) => note.content.startsWith(SETTINGS_COMMENT_MARKER)));
+      guard.next(page.next_cursor);
       cursor = page.next_cursor ?? undefined;
     } while (cursor);
     return found;
@@ -153,18 +249,25 @@ export const createPreferencesSlice: Slice<PreferencesSlice> = (set, get) => ({
   walkthrough: false,
   prefs: defaultPreferences(detectLocale()),
   setPrefs(patch) {
+    if (patch.seenVersion && !get().demo) markReleaseSeen(get().snapshot.user?.id, patch.seenVersion);
     /* During the tour a change is the account's, not the tour's: it goes to
        the preferences kept aside, and is written when the tour ends. */
     if (tourPrefsBackup) {
+      const before = tourPrefsBackup;
       tourPrefsBackup = { ...tourPrefsBackup, ...patch };
+      journalPreferenceChange(get, before, tourPrefsBackup);
       tourPrefsChanged = true;
+      if (get().connected && !get().demo) markPrefsDirty();
       void idb.savePrefs(PREFS_KEY, tourPrefsBackup);
       set({ prefs: tourPreferences({ ...get().prefs, ...patch }) });
       return;
     }
+    if (get().connected && !get().demo) markPrefsDirty(get().prefs);
     const prefs = { ...get().prefs, ...patch };
     if (prefs.estimateStorage === 'duration' && !canStoreDurations(get().snapshot.user)) prefs.estimateStorage = 'tag';
     if (patch.weekLabel !== undefined) setWeekLabel(prefs.weekLabel);
+    if (patch.monthLabel !== undefined) setMonthLabel(prefs.monthLabel);
+    journalPreferenceChange(get, get().prefs, prefs);
     set({ prefs });
     void idb.savePrefs(PREFS_KEY, prefs);
     schedulePreferencesWrite(get);
@@ -173,17 +276,37 @@ export const createPreferencesSlice: Slice<PreferencesSlice> = (set, get) => ({
     if (tourPrefsBackup) {
       /* A view arranged during the tour is the demo's: nothing is kept. */
       const current = readViewPrefs(get().prefs, viewKey);
-      set({ prefs: { ...get().prefs, views: { ...get().prefs.views, [viewKey]: { ...current, ...patch } } } });
+      const { fullWidth, ...own } = patch;
+      set({ prefs: { ...get().prefs, ...(fullWidth === undefined ? {} : { listFullWidth: fullWidth }), views: { ...get().prefs.views, [viewKey]: { ...current, ...own } } } });
       return;
     }
+    if (get().connected && !get().demo) markPrefsDirty(get().prefs);
     const current = readViewPrefs(get().prefs, viewKey);
+    /* Full width belongs to no page: it is the lists' as a whole (#403). */
+    const { fullWidth, ...own } = patch;
     const prefs = {
       ...get().prefs,
-      views: { ...get().prefs.views, [viewKey]: { ...current, ...patch } },
+      ...(fullWidth === undefined ? {} : { listFullWidth: fullWidth }),
+      views: { ...get().prefs.views, [viewKey]: { ...current, ...own } },
     };
+    journalPreferenceChange(get, get().prefs, prefs);
     set({ prefs });
     void idb.savePrefs(PREFS_KEY, prefs);
     schedulePreferencesWrite(get);
+  },
+  setProjectViews(projectId, tabs) {
+    const projectViews = { ...get().prefs.projectViews };
+    if (tabs) projectViews[projectId] = { tabs }; else delete projectViews[projectId];
+    get().setPrefs({ projectViews });
+  },
+  setActiveView(projectId, viewId) {
+    if (get().prefs.activeViews[projectId] === viewId) return;
+    get().setPrefs({ activeViews: { ...get().prefs.activeViews, [projectId]: viewId } });
+  },
+  removeViewPrefs(keys) {
+    const views = { ...get().prefs.views };
+    for (const key of keys) delete views[key];
+    get().setPrefs({ views });
   },
   setLocale(locale) {
     get().setPrefs({ locale });
@@ -203,19 +326,59 @@ export const createPreferencesSlice: Slice<PreferencesSlice> = (set, get) => ({
    * 1.12 gets the comment and loses the task.
    */
   async ensurePreferencesTask(localChange = false) {
-    if (!get().connected || get().demo || creatingPreferencesTask || tourSnapshotBackup) return;
-    const generation = preferencesGeneration;
+    if (!get().connected || get().demo || tourSnapshotBackup) return;
+    localChange ||= dirtySince !== null;
+    /* Already writing: a change made here since would be lost if this call
+       simply stopped, and the next sync would read the old settings back. */
+    if (creatingPreferencesTask) { if (localChange) writeAgain = true; return; }
     creatingPreferencesTask = true;
+    const generation = dirtyGeneration;
+    const owner = get().snapshot.user?.id;
+    const stillOwner = () => Boolean(owner && get().connected && get().snapshot.user?.id === owner);
+    const write = async () => {
     try {
+      if (!stillOwner()) return;
+      try { await journalWrites; } catch { return; }
+      const changes = await idb.readPreferenceChanges<Preferences>(owner!);
+      localChange ||= changes.length > 0;
       let snapshot = get().snapshot;
       const inbox = snapshot.user?.inbox_project_id;
       if (!inbox) return;
 
       let comments = settingsComments(snapshot);
+      // Offline edits may update a known, readable comment; never create or
+      // overwrite one while its account state is unknown or unreadable.
+      if (!get().settingsChecked && (!localChange || comments.length === 0 || comments.some((note) => !readSettingsComment(note.content)))) return;
+      // A different window may have changed a different setting since our
+      // snapshot. Read under the cross-window lock and merge our actual edits.
+      if (localChange && (dirtyBase || changes.length > 0) && get().settingsChecked) {
+        const fetched = await fetchSettingsComments(inbox);
+        if (!stillOwner() || fetched === null) return;
+        if (fetched.length) {
+          const notes = { ...snapshot.notes };
+          for (const note of fetched) notes[note.id] = note;
+          snapshot = { ...snapshot, notes };
+          comments = settingsComments(snapshot);
+          const remote = readSettingsComment(comments[0].content);
+          if (!remote) return;
+          const local = get().prefs;
+          const fresh = mergeSynced(local, remote, local.locale);
+          const combined = changes.length
+            ? changes.reduce((value, change) => mergePreferenceChanges(change.before, change.after, value), fresh)
+            : mergePreferenceChanges(dirtyBase!, local, fresh);
+          dirtyBase = fresh;
+          void idb.savePrefs(PREFS_BASE_KEY, fresh);
+          set({ snapshot, prefs: combined });
+          void idb.savePrefs(PREFS_KEY, combined);
+        } else if (comments.length === 0 && changes.length) {
+          const combined = changes.reduce((value, change) => mergePreferenceChanges(change.before, change.after, value), get().prefs);
+          set({ prefs: combined });
+          void idb.savePrefs(PREFS_KEY, combined);
+        }
+      }
       if (comments.length === 0) {
         const fetched = await fetchSettingsComments(inbox);
-        if (generation !== preferencesGeneration) return;
-        if (fetched === null) return; // unreachable: try again on the next sync
+        if (!stillOwner() || fetched === null) return; // unreachable: try again on the next sync
         if (fetched.length > 0) {
           const notes = { ...get().snapshot.notes };
           for (const note of fetched) notes[note.id] = note;
@@ -228,6 +391,7 @@ export const createPreferencesSlice: Slice<PreferencesSlice> = (set, get) => ({
           const canonical = localChange ? null : remotePreferences(snapshot, get().prefs);
           if (canonical) {
             setWeekLabel(canonical.weekLabel);
+            setMonthLabel(canonical.monthLabel);
             set({ prefs: canonical });
             void idb.savePrefs(PREFS_KEY, canonical);
           }
@@ -235,6 +399,7 @@ export const createPreferencesSlice: Slice<PreferencesSlice> = (set, get) => ({
         }
       }
 
+      if (!stillOwner()) return;
       const [current, ...duplicates] = comments;
       const prefs = get().prefs;
       const content = settingsCommentContent(prefs);
@@ -253,7 +418,13 @@ export const createPreferencesSlice: Slice<PreferencesSlice> = (set, get) => ({
       for (const duplicate of duplicates) commands.push(command('note_delete', { id: duplicate.id }));
       const legacy = legacySettingsTask(snapshot);
       if (legacy) commands.push(deleteItem(legacy.id));
-      if (commands.length === 0) return;
+      if (commands.length === 0) {
+        // The account already says this, unless what says so is still waiting to go.
+        const queued = (await idb.readQueue()).some((cmd) => (cmd.type === 'note_update' && cmd.args.id === current?.id)
+          || (cmd.type === 'note_add' && String(cmd.args.content ?? '').startsWith(SETTINGS_COMMENT_MARKER)));
+        if (!queued) { await idb.removePreferenceChanges(changes.map((change) => change.id)); clearPrefsDirty(generation); }
+        return;
+      }
 
       const written = commands.some((cmd) => cmd.type === 'note_add' || cmd.type === 'note_update');
       await get().apply(commands, (state) => {
@@ -271,6 +442,39 @@ export const createPreferencesSlice: Slice<PreferencesSlice> = (set, get) => ({
         if (legacy) delete items[legacy.id];
         return { ...state, notes, items };
       });
+      /* Delivered: the account has this device's settings. Still in the
+         outbox: the mark stays, and the next launch writes them again. */
+      if (!stillOwner()) return;
+      const sent = new Set(commands.map((cmd) => cmd.uuid));
+      if (written && !(await idb.readQueue()).some((cmd) => sent.has(cmd.uuid))
+        && settingsComments(get().snapshot).some((note) => settingsCommentMatches(note.content, prefs))) {
+        await idb.removePreferenceChanges(changes.map((change) => change.id));
+        clearPrefsDirty(generation);
+      }
+    } finally {
+      creatingPreferencesTask = false;
+      if (writeAgain) {
+        writeAgain = false;
+        if (stillOwner()) window.setTimeout(() => void get().ensurePreferencesTask(true), 0);
+      }
+    }
+    };
+    /* Waiting for another window's turn can run out. Nothing is lost then —
+       the changes stay journaled and the mark stays set — so the next sync
+       tries again; it must not surface as an unhandled rejection. */
+    const waitedTooLong = (error: unknown) => (error instanceof DOMException && error.name === 'AbortError')
+      || (error instanceof Error && /Timed out waiting for another window|Lost ownership of the sync turn/.test(error.message));
+    try {
+      if (typeof navigator !== 'undefined' && navigator.locks) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 20_000);
+        try { await navigator.locks.request<Promise<void>>(`tde-preferences:${owner}`, { signal: controller.signal }, write); }
+        finally { clearTimeout(timeout); }
+      } else if (typeof indexedDB !== 'undefined') {
+        await leaseTurn(`tde-preferences:${owner}`, write);
+      } else await write();
+    } catch (error) {
+      if (!waitedTooLong(error)) throw error;
     } finally {
       creatingPreferencesTask = false;
     }

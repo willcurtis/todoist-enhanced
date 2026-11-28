@@ -1,3 +1,4 @@
+import { readClockRange } from './clockRange';
 import { readNaturalDate } from './nlp';
 import type { DateFormat } from './dates';
 import { findLinks } from './markdown';
@@ -31,7 +32,7 @@ import type { DisplayPriority, Snapshot } from './types';
  */
 
 export type HighlightKind =
-  'date' | 'recurrence' | 'project' | 'priority' | 'label' | 'duration' | 'link';
+  'date' | 'recurrence' | 'project' | 'priority' | 'label' | 'duration' | 'link' | 'assignee';
 
 export interface Highlight {
   start: number;
@@ -65,6 +66,8 @@ export interface Shorthand {
   sectionId: string | null;
   priority: DisplayPriority | null;
   labels: string[];
+  /** Who `+name` gave the task to, when the project has such a person. */
+  assigneeId: string | null;
   /** `yyyy-MM-dd`, or with a time when one was given. */
   date: string | null;
   /**
@@ -105,6 +108,10 @@ function readName<T>(text: string, find: (name: string) => T | undefined): { fou
 export function parseShorthand(
   raw: string, snapshot: Snapshot, naturalDates: boolean, refused: TextRange[] = [],
   dateFormat: DateFormat = 'dmy',
+  /** Who a task of this project can be given to, for `+name`. Asked once the project is known. */
+  peopleOf?: (projectId: string | null) => Array<{ id: string; name: string }>,
+  baseDate?: string,
+  locale?: 'en' | 'fr',
 ): Shorthand {
   const ranges: Highlight[] = [];
   const claim = (start: number, length: number, kind: HighlightKind, tone?: string, keep?: boolean) =>
@@ -197,25 +204,58 @@ export function parseShorthand(
   /* A tag starts a word: `@work` after a space or at the start. Glued to
      something, it is not one: `@@link0@@` is text, and so is the `@example` of
      an address like `me@example.com`, which used to make a tag out of it. */
-  for (const label of raw.matchAll(/(?<=^|\s)@([\p{L}\p{N}_-]+)/gu)) {
-    if (isOff(label.index!, label[0].length)) continue;
-    labels.push(label[1]);
-    const tag = Object.values(snapshot.labels).find(
-      (l) => !l.is_deleted && fold(l.name) === fold(label[1]),
-    );
-    claim(label.index!, label[0].length, 'label', tag ? colorValue(tag.color) : undefined);
+  const findLabel = (text: string) => Object.values(snapshot.labels).find(
+    (l) => !l.is_deleted && fold(l.name) === fold(text),
+  );
+  /* A tag name is words joined by slashes: `@Status/Waiting` is one tag, whether
+     or not it exists yet (#477). A slash with nothing after it is not part of it. */
+  const tagChar = '(?:[\\p{L}\\p{N}\\p{Extended_Pictographic}_-]|\\u200d|\\ufe0f)';
+  const tagPattern = new RegExp(`(?<=^|\\s)@(${tagChar}+(?:/${tagChar}+)*)`, 'gu');
+  for (const label of raw.matchAll(tagPattern)) {
+    /* A name with characters beyond these is still read when it is a tag that
+       exists, as before. */
+    const run = /^\S+/u.exec(raw.slice(label.index! + 1))?.[0] ?? '';
+    const whole = run.length > label[1].length ? readName(run, findLabel) : null;
+    const typed = whole && whole.length > label[1].length ? run.slice(0, whole.length) : label[1];
+    const length = 1 + typed.length;
+    if (isOff(label.index!, length)) continue;
+    labels.push(typed);
+    const tag = findLabel(typed);
+    claim(label.index!, length, 'label', tag ? colorValue(tag.color) : undefined);
+  }
+
+  /* `+Anne` gives the task to a person of the project, the way Todoist does:
+     the first name, or the whole name run together. Only a person who exists
+     is read, so `1 +1` and `a + b` stay what they are. */
+  let assigneeId: string | null = null;
+  const candidates = peopleOf ? peopleOf(projectId) : [];
+  if (candidates.length > 0) {
+    for (const mention of raw.matchAll(/(?<=^|\s)\+([\p{L}\p{N}_.-]+)/gu)) {
+      if (isOff(mention.index!, mention[0].length)) continue;
+      const word = fold(mention[1]);
+      const person = candidates.find((c) => fold(c.name) === word || fold(c.name.split(/\s+/)[0]) === word);
+      if (!person) continue;
+      assigneeId = person.id;
+      claim(mention.index!, mention[0].length, 'assignee');
+    }
   }
 
   /* An estimate in brackets. Anything `parseDurationInput` understands goes
      inside them — (25), (1h30), (90 min) — and anything it does not is left
      alone, because brackets in a task name are usually just brackets. */
   let durationClaim: { start: number; length: number } | null = null;
-  for (const bracket of raw.matchAll(/\(([^)]{1,12})\)/g)) {
+  for (const bracket of raw.matchAll(/\(([^)]{1,48})\)/g)) {
     if (isOff(bracket.index!, bracket[0].length)) continue;
     const value = parseDurationInput(bracket[1]);
     if (value === null) continue;
     minutes = value;
     durationClaim = { start: bracket.index!, length: bracket[0].length };
+  }
+  for (const phrase of raw.matchAll(/\b(?:for|pendant)\s+(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|un|une|deux|trois|quatre|cinq|sept|huit|neuf|dix|onze|douze|fifteen|quinze|thirty|trente)\s*(?:hours?|heures?|h|minutes?|mins?|min|m))(?:\s+(?:and|et)?\s*(?:\d+|one|two|un|une|quinze|fifteen|trente|thirty)\s*(?:minutes?|mins?|min|m))?\b/gi)) {
+    if (durationClaim || isOff(phrase.index!, phrase[0].length)) continue;
+    const body = phrase[0].replace(/^(?:for|pendant)\s+/i, '').replace(/\s+(?:and|et)\s+/i, ' ');
+    const value = parseDurationInput(body);
+    if (value !== null) { minutes = value; durationClaim = { start: phrase.index!, length: phrase[0].length }; }
   }
   if (durationClaim) claim(durationClaim.start, durationClaim.length, 'duration');
 
@@ -240,7 +280,7 @@ export function parseShorthand(
     for (let guard = 0; guard < 8; guard += 1) {
       const repeat = readRecurrence(text);
       if (!repeat) break;
-      last = { at: repeat.index, length: repeat.matched.length, reading: repeat };
+      if (!locale || repeat.lang === locale) last = { at: repeat.index, length: repeat.matched.length, reading: repeat };
       text = blank(text, repeat.index, repeat.matched.length);
     }
     if (last?.reading) {
@@ -253,6 +293,11 @@ export function parseShorthand(
     }
   }
 
+  const timeRange = naturalDates ? readClockRange(mask(raw, [...ranges.filter((range) => range.kind !== 'duration'), ...refused, ...linkRanges])) : null;
+  if (timeRange) {
+    minutes = timeRange.minutes;
+    claim(timeRange.index, timeRange.length, 'date');
+  }
   let date: string | null = null;
   if (naturalDates) {
     /* The date is read from what the explicit syntax has not already claimed,
@@ -261,7 +306,7 @@ export function parseShorthand(
     let text = mask(raw, [...ranges, ...refused, ...linkRanges]);
     let last: { at: number; length: number; date: string } | null = null;
     for (let guard = 0; guard < 8; guard += 1) {
-      const reading = readNaturalDate(text, new Date(), { dateFormat });
+      const reading = readNaturalDate(text, new Date(), { dateFormat, bareTime: guard === 0, locale });
       if (!reading) break;
       last = { at: reading.index, length: reading.matched.length, date: reading.date };
       text = blank(text, reading.index, reading.matched.length);
@@ -270,6 +315,23 @@ export function parseShorthand(
       date = last.date;
       claim(last.at, last.length, 'date');
     }
+  }
+
+  if (timeRange) {
+    const hour = String(Math.floor(timeRange.start / 60)).padStart(2, '0');
+    const minute = String(timeRange.start % 60).padStart(2, '0');
+    const day = date?.slice(0, 10) ?? baseDate?.slice(0, 10) ?? readNaturalDate(`at ${hour}:${minute}`)?.date.slice(0, 10);
+    if (day) date = `${day}T${hour}:${minute}:00`;
+  }
+
+  // Small standalone h-values are durations; explicit clock readings have already claimed their range.
+  const durationText = mask(raw, [...ranges, ...refused, ...linkRanges]);
+  for (const match of durationText.matchAll(/(?<![\p{L}\p{N}_])([1-6]\s*h(?:\s*[0-5]\d)?)(?![\p{L}\p{N}_])/giu)) {
+    if (/(?:at|à|a)\s*$/.test(durationText.slice(0, match.index))) continue;
+    const value = parseDurationInput(match[1]);
+    if (value === null || durationClaim) continue;
+    minutes = value;
+    claim(match.index!, match[0].length, 'duration');
   }
 
   /* A link is marked last. Nothing above reads inside one, so a mark can no
@@ -281,7 +343,7 @@ export function parseShorthand(
   const clean = dedupe(ranges);
   return {
     content: strip(raw, clean),
-    projectId, sectionId, priority, labels, date, recurrence, minutes,
+    projectId, sectionId, priority, labels, assigneeId, date, recurrence, minutes,
     ranges: clean,
   };
 }
@@ -302,11 +364,11 @@ export function parseShorthand(
  * left alone.
  */
 export function savedRefusals(
-  raw: string, snapshot: Snapshot, naturalDates: boolean, dateFormat: DateFormat = 'dmy',
+  raw: string, snapshot: Snapshot, naturalDates: boolean, dateFormat: DateFormat = 'dmy', locale?: 'en' | 'fr',
 ): TextRange[] {
   const refused: TextRange[] = [];
   for (let guard = 0; guard < 16; guard += 1) {
-    const found = parseShorthand(raw, snapshot, naturalDates, refused, dateFormat).ranges
+    const found = parseShorthand(raw, snapshot, naturalDates, refused, dateFormat, undefined, undefined, locale).ranges
       .filter((range) => !range.keep);
     if (found.length === 0) break;
     refused.push(...found.map(({ start, end }) => ({ start, end })));
@@ -406,7 +468,7 @@ export function splitTrailingEstimate(text: string): { content: string; minutes:
  */
 export function trailingEstimate(text: string): { start: number; end: number; minutes: number } | null {
   const body = text.trimEnd();
-  const match = /\(([^)]{1,12})\)$/.exec(body);
+  const match = /\(([^)]{1,48})\)$/.exec(body);
   if (!match) return null;
   const minutes = parseDurationInput(match[1]);
   if (minutes === null || !body.slice(0, match.index).trim()) return null;

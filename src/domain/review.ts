@@ -1,8 +1,9 @@
-import { addDays, startOfDay } from 'date-fns';
-import type { CompletedItem, Item, Project } from './types';
+import { summariseLoad } from './load';
+import { addDays, endOfWeek, startOfDay } from 'date-fns';
+import { isUncompletable, type CompletedItem, type Item, type Project } from './types';
 import { anytimeItems, bucketOf, isOpen, weekItems } from './views';
-import { effectiveEstimate, estimateOf } from './estimates';
-import { dueDate } from './dates';
+import { estimateOf } from './estimates';
+import { deadlineDate, dueDate } from './dates';
 
 /**
  * A review is a pass over the things a week quietly accumulates.
@@ -76,6 +77,7 @@ export interface ReviewInput {
   completed: CompletedItem[];
   inboxProjectId: string | null;
   now: Date;
+  weekStartsOn?: 0 | 1 | 2 | 3 | 4 | 5 | 6;
   /** How long a project may go untouched before the review mentions it. */
   quietAfterDays: number;
   /** The week's capacity, so the last step can say whether the next one fits. */
@@ -153,6 +155,10 @@ function contentOf(
 ): Pick<ReviewStep, 'items' | 'projects' | 'completed'> {
   const empty = { items: [] as Item[], projects: [] as Project[], completed: [] as CompletedItem[] };
   const { roots, now } = input;
+  const deadlineThisWeek = (item: Item) => {
+    const deadline = deadlineDate(item);
+    return deadline !== null && deadline >= startOfDay(now) && deadline <= endOfWeek(now, { weekStartsOn: input.weekStartsOn ?? 1 });
+  };
 
   switch (id) {
     case 'overdue':
@@ -186,8 +192,8 @@ function contentOf(
           const bucket = bucketOf(i, now);
           const inPlay = cadence === 'daily'
             ? bucket === 'overdue' || bucket === 'today'
-            : bucket === 'overdue' || bucket === 'today' || bucket === 'anytime';
-          return inPlay && estimateOf(i) === null;
+            : bucket === 'overdue' || bucket === 'today' || bucket === 'anytime' || deadlineThisWeek(i);
+          return inPlay && !isUncompletable(i) && estimateOf(i) === null;
         }),
       };
 
@@ -201,7 +207,7 @@ function contentOf(
       /* Everything the coming week is carrying, which is exactly what My week
          shows and measures. The step is the same reading, at the moment it is
          still cheap to change. */
-      return { ...empty, items: weekItems(roots, now) };
+      return { ...empty, items: roots.filter((item) => weekItems([item], now).length > 0 || deadlineThisWeek(item)) };
 
     case 'stats':
       /* The figures are read from the same completions the first step lists,
@@ -291,10 +297,7 @@ export function buildReview(cadence: ReviewCadence, input: ReviewInput): ReviewS
 /** True when the week ahead asks for more time than the settings allow it. */
 function overloaded(items: Item[], input: ReviewInput): boolean {
   if (input.weeklyCapacityMinutes <= 0) return false;
-  const minutes = items.reduce(
-    (total, item) => total + (effectiveEstimate(item, input.childrenOf).minutes ?? 0),
-    0,
-  );
+  const minutes = summariseLoad(items, input.childrenOf, null).estimatedMinutes;
   return minutes > input.weeklyCapacityMinutes;
 }
 

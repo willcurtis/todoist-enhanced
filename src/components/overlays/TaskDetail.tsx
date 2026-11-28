@@ -1,39 +1,55 @@
+import { useDataSnapshot } from '@/hooks/useDataSnapshot';
+import { TodoistMark } from '../TodoistMark';
+import { takeCommentsRequest } from '../TaskCommentBadge';
+import { useDismissiblePopover } from '@/hooks/useDismissiblePopover';
+import { Select } from '../Select';
+import { TaskActions } from '../TaskActions';
+import { usePhone } from '@/hooks/usePhone';
+import { useProjectPeople } from '@/hooks/useProjectPeople';
+import { AssigneeBadge } from '../AssigneeBadge';
+import { AssigneeField } from '../AssigneeField';
 import { useCreateTag } from '@/hooks/useCreateTag';
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { copyText, isTemporaryId, todoistTaskUrl } from '@/api/links';
 import { useDraggable, useDroppable } from '@dnd-kit/core';
 import { Overlay } from './Overlay';
 import { isTopOverlay } from './overlayStack';
 import { Icon } from '../Icon';
 import { ProgressRing } from '../ProgressRing';
+import { PomodoroButton } from '../PomodoroButton';
+import { editSurfaceKeys } from '../editSurfaceKeys';
 import { ChecklistProgress, DescriptionEditor, DescriptionView } from '../Checklist';
-import { toggleItemAt } from '@/domain/checklist';
+import { checklistPreview, toggleItemAt } from '@/domain/checklist';
 import { useT } from '@/hooks/useT';
 import { useMenuKeys } from '@/hooks/useMenuKeys';
 import { useData } from '@/hooks/useData';
 import { navigate } from '@/hooks/useRoute';
 import { useStore } from '@/store/store';
+import { completionTick } from '@/store/tick';
 import { useConfirm } from './Confirm';
 import {
   effectiveEstimate, formatDuration,
 } from '@/domain/estimates';
 import {
-  deadlineDate, dueDate, formatRelativeDay, hasTime, toApiDate, toApiDateTime,
+  deadlineDate, dueDate, formatRelativeDay, formatTime, hasTime, isOverdue, toApiDate, toApiDateTime,
 } from '@/domain/dates';
-import { plainTitle, renderTitle, titleLinks } from '@/domain/markdown';
-import { parseShorthand, savedRefusals, splitTrailingEstimate, type TextRange } from '@/domain/shorthand';
+import { nextOccurrence, nextOccurrenceLabel } from '@/domain/nextOccurrence';
+import { plainTitle, renderInlineMarkdown, renderTitle, titleLinks } from '@/domain/markdown';
+import { parseShorthand, savedRefusals, type TextRange } from '@/domain/shorthand';
 import { dueForDate } from '@/domain/recurrence';
-import { EstimateField } from '../EstimateField';
+import { DurationField } from '../DurationField';
 import { TaskNameField } from '../TaskNameField';
 import { PlacementField } from '../PlacementField';
 import { CommentThread } from '../CommentThread';
 import { DateField } from '../DateField';
 import { markerStyle } from '@/domain/colors';
-import { Select } from '../Select';
 import { assignees } from '@/domain/sharing';
-import { displayTaskContent, isUncompletable, toDisplayPriority, toTodoistPriority, type Item } from '@/domain/types';
+import { ESTIMATE_PREFIX, displayTaskContent, isUncompletable, toggleUncompletableContent, toDisplayPriority, toTodoistPriority, weekLabel, type Item, monthLabel } from '@/domain/types';
+import { dropMutation, type DropTarget } from '@/domain/dnd';
+import { taskShortcuts } from '../DatePicker';
 import { matchesSearch } from '@/domain/search';
 import { byLabelOrder } from '@/domain/orderKey';
+import { intlDate } from '@/lib/intl';
 
 interface TaskDetailProps {
   taskId: string | null;
@@ -51,7 +67,7 @@ export const subtaskRowId = (id: string): string => `subtask:${id}`;
  * way the sidebar's project rows do, and it is both the handle and the landing
  * place — dropping one on another puts it in that one's position.
  */
-function SubtaskRow({ id, done, children }: { id: string; done: boolean; children: React.ReactNode }) {
+function SubtaskRow({ id, done, uncompletable, children }: { id: string; done: boolean; uncompletable: boolean; children: React.ReactNode }) {
   const rowId = subtaskRowId(id);
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({ id: rowId });
   const { setNodeRef: setDropRef, isOver } = useDroppable({ id: rowId });
@@ -60,6 +76,8 @@ function SubtaskRow({ id, done, children }: { id: string; done: boolean; childre
   return (
     <div
       ref={setDropRef}
+      data-uncompletable={uncompletable ? '' : undefined}
+      data-task-id={id}
       className={`subtaskrow${done ? ' done' : ''}${isDragging ? ' lifting' : ''}${isOver && !isDragging ? ' landing' : ''}`}
     >
       {/* Dragged by its handle, so the row's own controls keep working. */}
@@ -72,18 +90,63 @@ function SubtaskRow({ id, done, children }: { id: string; done: boolean; childre
 }
 
 function EditableSubtask({ child, onOpen }: { child: Item; onOpen: (id: string) => void }) {
-  const { t } = useT();
+  const { t, locale } = useT();
   const updateTask = useStore((s) => s.updateTask);
   const toggleTask = useStore((s) => s.toggleTask);
-  const removeTask = useStore((s) => s.removeTask);
-  const confirm = useConfirm();
+  const setRecurrence = useStore((s) => s.setRecurrence);
+  const snapshot = useDataSnapshot();
+  const naturalDates = useStore((s) => s.prefs.naturalDates);
+  const dateFormat = useStore((s) => s.prefs.dateFormat);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(child.content);
+  /* The words the title already had are not read again as an order (#117). */
+  const [refusals, setRefusals] = useState<TextRange[]>([]);
   const editRef = useRef<HTMLButtonElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const hour12 = useStore((s) => s.prefs.hour12);
+  const fields = useStore((s) => s.prefs.taskFields);
+  const due = dueDate(child);
+  const deadline = deadlineDate(child);
+  /* A subtask committed to the week or the month with no day is shown by that, as a row does, not by the tag that carries it. */
+  const horizon = child.due ? null : child.labels.some((l) => l.toLowerCase() === weekLabel().toLowerCase())
+    ? 'review.to.anytime' as const
+    : child.labels.some((l) => l.toLowerCase() === monthLabel().toLowerCase()) ? 'review.to.month' as const : null;
+  const labels = child.labels.filter((label) => !label.toLowerCase().startsWith(ESTIMATE_PREFIX)
+    && !(horizon && [weekLabel().toLowerCase(), monthLabel().toLowerCase()].includes(label.toLowerCase())));
+  const preview = fields.description ? checklistPreview(child.description) : '';
+  const { childrenOf } = useData();
+  const { minutes, computed } = effectiveEstimate(child, childrenOf);
+  /* The chips a task row draws, in the order the person chose in Display (a subtask lives in its parent's project, so the project is left out). */
+  const detailOrder = useStore((s) => s.prefs.detailOrder);
+  const labelColours = Object.values(snapshot.labels);
+  const pieces: Partial<Record<string, ReactNode>> = {
+    estimate: fields.estimate && minutes !== null && (
+      <span className="est" title={computed ? t('task.computedEstimate') : undefined}>
+        <Icon name="clock" />{formatDuration(minutes, locale)}{computed && '*'}
+      </span>),
+    date: fields.date && (due ? (
+      <span className={isOverdue(child) ? 'late' : 'at'}>
+        <Icon name="calendar" />
+        {formatRelativeDay(due, locale)}{hasTime(child.due) && ` ${formatTime(due, locale, hour12)}`}
+      </span>) : horizon && (
+      <span className="at tone-later"><Icon name="calendar" />{t(horizon)}</span>)),
+    deadline: fields.deadline && deadline && <span className="deadline"><Icon name="deadline" />{formatRelativeDay(deadline, locale)}</span>,
+    labels: fields.labels && labels.map((label) => (
+      <span className="tag" key={label} style={markerStyle(labelColours.find((l) => l.name === label)?.color)}>
+        <Icon name="tag" size="sm" />{label}
+      </span>)),
+  };
+  const chips = detailOrder.map((chip) => {
+    const piece = pieces[chip];
+    return Array.isArray(piece) ? (piece.length > 0 ? <Fragment key={chip}>{piece}</Fragment> : null) : piece ? <Fragment key={chip}>{piece}</Fragment> : null;
+  });
 
   useEffect(() => {
-    if (!editing) setDraft(child.content);
+    if (!editing) {
+      setDraft(child.content);
+      setRefusals(savedRefusals(child.content, snapshot, naturalDates, dateFormat, locale));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-read only when the title or the mode changes.
   }, [child.content, editing]);
 
   const stopEditing = () => {
@@ -91,64 +154,73 @@ function EditableSubtask({ child, onOpen }: { child: Item; onOpen: (id: string) 
     requestAnimationFrame(() => editRef.current?.focus());
   };
   const save = () => {
-    const content = draft.trim();
+    /* Read as a title is (#264): a date, a repeat, `p1`, `@tag` and an
+       estimate apply to the subtask. A `#project` stays text, since a subtask
+       cannot live outside its parent's project. */
+    const first = parseShorthand(draft, snapshot, naturalDates, refusals, dateFormat, undefined, undefined, locale);
+    const asText = first.ranges.filter((r) => r.kind === 'project').map(({ start, end }) => ({ start, end }));
+    const read = asText.length > 0
+      ? parseShorthand(draft, snapshot, naturalDates, [...refusals, ...asText], dateFormat, undefined, undefined, locale) : first;
+    const content = read.content.trim();
     if (!content) { inputRef.current?.focus(); return; }
-    if (content !== child.content) void updateTask(child.id, { content });
+    const fields: Record<string, unknown> = {};
+    const storedContent = content;
+    if (storedContent !== child.content) fields.content = storedContent;
+    if (read.date) fields.due = dueForDate(child.due, read.date);
+    if (read.priority) fields.priority = toTodoistPriority(read.priority);
+    if (read.labels.length > 0) fields.labels = [...new Set([...child.labels, ...read.labels])];
+    if (read.minutes !== null) fields.estimateMinutes = read.minutes;
+    if (Object.keys(fields).length > 0) void updateTask(child.id, fields);
+    if (read.recurrence) void setRecurrence(child.id, read.recurrence);
     stopEditing();
   };
-  const deleteSubtask = async () => {
-    const ok = await confirm({
-      title: t('task.deleteTitle'),
-      body: t('task.deleteConfirm', { name: child.content }),
-      confirmLabel: t('task.delete'),
-      destructive: true,
-    });
-    if (ok) {
-      await removeTask(child.id);
-      document.querySelector<HTMLElement>('.detail-section .addline')?.focus();
-    } else editRef.current?.focus();
-  };
-
   return (
     /* The box and the title both read `child.checked`, through the row's
        `done` class, so one can never say done while the other says open (#164). */
-    <SubtaskRow id={child.id} done={child.checked}>
-      {isUncompletable(child) ? (
-        <span className={`check p${toDisplayPriority(child.priority)} nocheck`} aria-hidden="true" />
-      ) : (
+    <SubtaskRow id={child.id} done={child.checked} uncompletable={isUncompletable(child)}>
+      {!isUncompletable(child) && (
         <span
           className={`check p${toDisplayPriority(child.priority)}`}
           role="checkbox"
           aria-checked={child.checked}
           aria-label={t('task.complete')}
           tabIndex={0}
-          onClick={() => void toggleTask(child.id)}
+          onClick={() => { completionTick(child); void toggleTask(child.id); }}
           onKeyDown={(event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault();
+              completionTick(child);
               void toggleTask(child.id);
             }
           }}
         ><Icon name="check" /></span>
       )}
       {editing ? (
-        <input
-          ref={inputRef}
-          className="textfield subtaskedit"
+        <TaskNameField
+          fieldRef={inputRef}
+          fieldClassName="textfield subtaskedit"
           autoFocus
           value={draft}
-          aria-label={t('detail.editSubtask')}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            event.stopPropagation();
-            if (event.key === 'Enter') { event.preventDefault(); save(); }
-            if (event.key === 'Escape') { event.preventDefault(); stopEditing(); }
-          }}
+          placeholder=""
+          ariaLabel={t('detail.editSubtask')}
+          onChange={setDraft}
+          onSubmit={save}
+          onCancel={stopEditing}
+          snapshot={snapshot}
+          naturalDates={naturalDates}
+          refusals={refusals}
+          onRefusals={setRefusals}
         />
       ) : (
-        <button className="subtasktitle" onClick={() => onOpen(child.id)}>
-          <span>{plainTitle(displayTaskContent(child))}</span>
-        </button>
+        <span className="subtaskbody">
+          <button className="subtasktitle" onClick={() => onOpen(child.id)}>
+            <AssigneeBadge id={child.responsible_uid} />
+            <span>{plainTitle(displayTaskContent(child))}</span>
+          </button>
+          {/* What the parent's list shows under a subtask, so it need not be opened to be read (#281). */}
+          {preview && <span className="tdesc" dangerouslySetInnerHTML={{ __html: renderInlineMarkdown(preview) }} />}
+          {chips.some(Boolean) && <span className="meta">{chips}</span>}
+        </span>
       )}
       <span className="subtaskactions">
         {editing ? (
@@ -158,9 +230,7 @@ function EditableSubtask({ child, onOpen }: { child: Item; onOpen: (id: string) 
             <Icon name="edit" size="sm" />
           </button>
         )}
-        <button className="subtaskaction danger" aria-label={t('detail.deleteSubtask')} onClick={() => void deleteSubtask()}>
-          {t('task.delete')}
-        </button>
+        <TaskActions item={child} childrenOf={childrenOf} onOpen={onOpen} fullMore />
       </span>
     </SubtaskRow>
   );
@@ -215,6 +285,8 @@ function PropLabel({ name, prop }: { name: string; prop: string }) {
 }
 
 export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
+  const phone = usePhone();
+  const pendingWrites = useStore((s) => s.pendingCount);
   const { t, locale } = useT();
   const { snapshot, childrenOf } = useData();
   const assignTask = useStore((s) => s.assignTask);
@@ -237,6 +309,17 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
   const overlayId = useId();
 
   const item = taskId ? snapshot.items[taskId] : null;
+  const skipDate = item ? nextOccurrence(item) : null;
+  useEffect(() => {
+    if (!item || !takeCommentsRequest(item.id)) return;
+    const frame = requestAnimationFrame(() => {
+      const section = document.querySelector<HTMLElement>('.detail-body .comments');
+      section?.scrollIntoView({ block: 'nearest' });
+      section?.querySelector<HTMLTextAreaElement>('textarea')?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [item]);
+  useProjectPeople(item?.project_id);
   const loadTask = useStore((s) => s.loadTask);
   const logbookEntry = useStore((s) => s.logbookEntry);
   /* A task completed before the last sync is not in the snapshot: it is
@@ -280,29 +363,24 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
   const [editingDescription, setEditingDescription] = useState(false);
   /* A title that holds links is read as the words it shows; clicking it opens the Markdown as written. */
   const [editingTitle, setEditingTitle] = useState(false);
+  const [focusDescription, setFocusDescription] = useState(false);
   const [subtaskDraft, setSubtaskDraft] = useState('');
   /** Readings of the title turned down while editing it. */
   const [refusals, setRefusals] = useState<TextRange[]>([]);
+  const [subtaskRefusals, setSubtaskRefusals] = useState<TextRange[]>([]);
   const [addingSubtask, setAddingSubtask] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [tagPickerOpen, setTagPickerOpen] = useState(false);
-  /* Escape puts the tag list away wherever the focus is in the panel — on a tag, on the search field, or
-     nowhere — rather than only from the search field, and the panel stays open behind it. */
-  useEffect(() => {
-    if (!tagPickerOpen) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.stopPropagation();
-      event.preventDefault();
-      setTagPickerOpen(false);
-    };
-    document.addEventListener('keydown', onKey, true);
-    return () => document.removeEventListener('keydown', onKey, true);
-  }, [tagPickerOpen]);
+  const tagsButton = useRef<HTMLButtonElement>(null);
+  const tagsPanel = useRef<HTMLDivElement | null>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
   const [tagQuery, setTagQuery] = useState('');
   const newTagChoice = useCreateTag(tagQuery);
+  const createLabelOn = useStore((s) => s.createLabelOn);
   const panelRef = useRef<HTMLDivElement>(null);
   const menuRef = useMenuKeys(menuOpen, () => setMenuOpen(false));
+  useDismissiblePopover(tagPickerOpen, tagsButton, tagsPanel, () => setTagPickerOpen(false), true);
+  useDismissiblePopover(menuOpen, moreButton, menuRef, () => setMenuOpen(false), true);
   const titleRef = useRef<HTMLTextAreaElement | HTMLInputElement>(null);
   /** Asked for, then done. The one action in here that cannot be taken back. */
   const askThenDelete = useCallback(() => {
@@ -391,15 +469,16 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
   // Re-seed the editable fields whenever a different task is opened.
   useEffect(() => {
     if (!item) return;
-    setTitle(item.content);
+    setTitle(displayTaskContent(item));
     setDescription(item.description);
     setEditingDescription(false);
     setEditingTitle(false);
+    setFocusDescription(false);
     setAddingSubtask(false);
     setSubtaskDraft('');
     /* The saved title is a name, not something being typed: nothing in it is
        read until it is edited (#117). */
-    setRefusals(savedRefusals(item.content, snapshot, naturalDates, dateFormat));
+    setRefusals(savedRefusals(displayTaskContent(item), snapshot, naturalDates, dateFormat, locale));
     setMenuOpen(false);
     setTagPickerOpen(false);
   }, [item?.id]); // eslint-disable-line react-hooks/exhaustive-deps -- Re-seed only for a different task; sync updates must preserve edits.
@@ -428,9 +507,17 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
   const links = titleLinks(item.content);
   const priority = toDisplayPriority(item.priority);
   const due = dueDate(item);
+  /* No day, but committed to the week or the month: the start date says so, in words. */
+  const hasTag = (name: string) => item.labels.some((l) => l.toLowerCase() === name.toLowerCase());
+  const horizonText = item.due ? null : hasTag(weekLabel()) ? t('review.to.anytime') : hasTag(monthLabel()) ? t('review.to.month') : null;
+  const moveTo = (target: DropTarget) => {
+    const mutation = dropMutation(item, target);
+    if (mutation?.update) return updateTask(item.id, mutation.update);
+  };
   const deadline = deadlineDate(item);
   const subtasks = childrenOf(item.id);
-  const doneSubtasks = subtasks.filter((c) => c.checked).length;
+  const countableSubtasks = subtasks.filter((c) => !isUncompletable(c));
+  const doneSubtasks = countableSubtasks.filter((c) => c.checked).length;
   const { minutes, computed } = effectiveEstimate(item, childrenOf);
   /* The parents above this task, outermost first. Guarded against a cycle the
      server should never send but which would otherwise hang the panel. */
@@ -445,7 +532,11 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
 
   const project = snapshot.projects[item.project_id];
   const section = item.section_id ? snapshot.sections[item.section_id] : null;
-  const visibleLabels = item.labels.filter((l) => !l.toLowerCase().startsWith('est-'));
+  const visibleLabels = item.labels.filter((l) => !l.toLowerCase().startsWith('est-')).sort((a, b) => {
+    const left = Object.values(snapshot.labels).find((l) => l.name === a);
+    const right = Object.values(snapshot.labels).find((l) => l.name === b);
+    return (left && right ? byLabelOrder(left, right) : 0) || a.localeCompare(b);
+  });
   const allTags = Object.values(snapshot.labels)
     .filter((l) => !l.is_deleted && !l.name.startsWith('est-'))
     .sort(byLabelOrder);
@@ -454,13 +545,11 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
   const { name: newTag, available: canCreateTag, busy: creatingTag } = newTagChoice;
   async function createAndAttachTag() {
     if (!item) return;
+    if (!newTagChoice.available || newTagChoice.busy) return;
     const taskId = item.id;
-    const name = await newTagChoice.create();
-    const current = useStore.getState().snapshot.items[taskId];
-    if (name && current) {
-      await updateTask(taskId, { labels: [...new Set([...current.labels, name])] });
-      setTagQuery('');
-    }
+    const query = newTagChoice.name;
+    setTagQuery('');
+    await createLabelOn(taskId, query);
   }
 
   const toggleTag = (name: string) => void updateTask(item.id, {
@@ -478,7 +567,7 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
    * stays in the name exactly as it was typed.
    */
   /** Whether the title holds an edit that has not been saved yet. */
-  const titleDirty = title !== item.content;
+  const titleDirty = title !== displayTaskContent(item) && title !== item.content;
 
   /* Both ways out of an edit also let the field go: a title that has just been
      saved is not being edited any more, and a box still wearing its focus ring
@@ -486,23 +575,29 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
   const releaseTitle = () => { titleRef.current?.blur(); };
 
   const cancelTitle = () => {
-    setTitle(item.content);
-    setRefusals(savedRefusals(item.content, snapshot, naturalDates, dateFormat));
+    setTitle(displayTaskContent(item));
+    setDescription(item.description);
+    setEditingTitle(false);
+    setEditingDescription(false);
+    setFocusDescription(false);
+    setRefusals(savedRefusals(displayTaskContent(item), snapshot, naturalDates, dateFormat, locale));
     releaseTitle();
   };
 
   const commitTitle = () => {
-    const read = parseShorthand(title, snapshot, naturalDates, refusals, dateFormat);
+    const read = parseShorthand(title, snapshot, naturalDates, refusals, dateFormat, undefined, undefined, locale);
     const next = read.content.trim();
     if (!next) {
       // Nothing left to call it by: the edit is dropped rather than the name.
-      setTitle(item.content);
-      setRefusals(savedRefusals(item.content, snapshot, naturalDates, dateFormat));
+      setTitle(displayTaskContent(item));
+      setRefusals(savedRefusals(displayTaskContent(item), snapshot, naturalDates, dateFormat, locale));
       return;
     }
 
     const fields: Record<string, unknown> = {};
-    if (next !== item.content) fields.content = next;
+    const storedContent = next;
+    if (storedContent !== item.content) fields.content = storedContent;
+    if (description !== item.description) fields.description = description;
     if (read.date) fields.due = dueForDate(item.due, read.date);
     if (read.priority) fields.priority = toTodoistPriority(read.priority);
 
@@ -549,13 +644,12 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
 
     /* Saved, the title is a name again: what is left of it is not read a
        second time. */
-    setRefusals(savedRefusals(next, snapshot, naturalDates, dateFormat));
+    setRefusals(savedRefusals(next, snapshot, naturalDates, dateFormat, locale));
     setTitle(next);
-    releaseTitle();
-  };
-  const commitDescription = () => {
+    setEditingTitle(false);
     setEditingDescription(false);
-    if (description !== item.description) void updateTask(item.id, { description });
+    setFocusDescription(false);
+    releaseTitle();
   };
   /* The box is ticked on the text as it is now, not as it was when the panel
      opened: two ticks in a row, or one after a sync, lose neither (#157). */
@@ -567,6 +661,8 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
   /* Opened on what the task says now: a box ticked since the panel opened is in it. */
   const startEditingDescription = () => {
     setDescription(useStore.getState().snapshot.items[item.id]?.description ?? item.description);
+    setEditingTitle(true);
+    setFocusDescription(true);
     setEditingDescription(true);
   };
 
@@ -576,17 +672,54 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
       setAddingSubtask(false);
       return;
     }
-    /* An estimate that ends the line is read the way the composer reads it
-       (#163): `Draft outline (5)` is a subtask of 5 minutes. */
-    const { content: title, minutes: estimate } = splitTrailingEstimate(content);
+    /* Read the way the composer reads a title (#264): a date, a repeat, `p1`,
+       `@tag` and `(25)` in the line apply to the subtask. A `#project` does
+       not: a subtask lives in its parent's project, so that word stays text. */
+    const first = parseShorthand(content, snapshot, naturalDates, subtaskRefusals, dateFormat, undefined, undefined, locale);
+    const keepAsText = first.ranges.filter((r) => r.kind === 'project').map(({ start, end }) => ({ start, end }));
+    const read = keepAsText.length > 0
+      ? parseShorthand(content, snapshot, naturalDates, [...subtaskRefusals, ...keepAsText], dateFormat, undefined, undefined, locale)
+      : first;
+    const title = read.content.trim() || content;
     void createTask({
       content: title,
       project_id: item!.project_id,
       parent_id: item!.id,
-      ...(estimate === null ? {} : { estimateMinutes: estimate }),
+      ...(read.priority ? { priority: toTodoistPriority(read.priority) } : {}),
+      ...(read.labels.length > 0 ? { labels: read.labels } : {}),
+      ...(read.minutes === null ? {} : { estimateMinutes: read.minutes }),
+      ...(read.recurrence
+        ? { due: { string: read.recurrence.string, lang: read.recurrence.lang, is_recurring: true } }
+        : read.date
+          ? { due: { date: read.date, timezone: null, string: read.date, lang: 'en', is_recurring: false } }
+          : {}),
     });
+    setSubtaskRefusals([]);
     setSubtaskDraft('');
   }
+
+  /* The section belongs here with the project rather than being left to the
+     breadcrumb: this is the panel a task is edited in, and where it lives was
+     the one property it could read but not change. A move, not an update:
+     `item_update` takes neither a project nor a section, so the field used to
+     move the task on screen only. One row, in one place: first on a wide
+     screen, last of the chips on a phone. */
+  const projectProp = (
+          <div className="prop" data-prop="project">
+            <PropLabel name={t('detail.project')} prop="project" />
+            <PlacementField
+              matchWidth
+              ariaLabel={t('detail.project')}
+              value={{ projectId: item.project_id, sectionId: item.section_id }}
+              onChange={(place) => void moveTask(
+                item.id,
+                place.sectionId
+                  ? { section_id: place.sectionId }
+                  : { project_id: place.projectId },
+              )}
+            />
+          </div>
+  );
 
   return (
     <Overlay
@@ -639,11 +772,12 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
               one sentence. */}
           <span className="crumbstep crumbself">
             <span className="crumb-sep">/</span>
-            <span className="crumbhere" aria-current="page">{plainTitle(displayTaskContent(item))}</span>
+            <span className="crumbhere" aria-current="page">{plainTitle(editingTitle ? title : displayTaskContent(item))}</span>
           </span>
         </nav>
 
         <div className="detail-tools">
+          <PomodoroButton taskId={item.id} />
           {walk.current && (
             <span className="detail-walk">
               <button
@@ -671,6 +805,8 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
               className="iconbtn"
               aria-label={t('task.moreActions')}
               title={t('task.moreActions')}
+              ref={moreButton}
+              aria-haspopup="menu"
               aria-expanded={menuOpen}
               onClick={() => setMenuOpen((v) => !v)}
             >
@@ -685,7 +821,7 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                     window.open(todoistTaskUrl(item.id), '_blank', 'noopener');
                   }}
                 >
-                  <span><Icon name="external" size="sm" /> {t('task.openInTodoist')}</span>
+                  <span><TodoistMark className="ic ic-sm menu-mark" /> {t('task.openInTodoist')}</span>
                 </button>
                 {!demo && !isTemporaryId(item.id) && (
                   <button
@@ -708,6 +844,10 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                 >
                   <span><Icon name="copy" size="sm" /> {t('task.duplicate')}</span>
                 </button>
+                <button className="opt" onClick={() => {
+                  setMenuOpen(false);
+                  void updateTask(item.id, { content: toggleUncompletableContent(item) });
+                }}><span><Icon name="lock" size="sm" /> {t(isUncompletable(item) ? 'task.makeCompletable' : 'task.makeUncompletable')}</span></button>
                 <hr />
                 <button className="opt danger" onClick={askThenDelete}>
                   <span><Icon name="close" size="sm" /> {t('task.delete')}</span>
@@ -728,25 +868,35 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
             <p className="detail-done">
               <Icon name="check" size="sm" />
               {t(item.checked ? 'detail.completedOn' : 'detail.completedNext', {
-                date: new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' })
+                date: intlDate(locale, { day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' })
                   .format(new Date(completedOn)),
               })}
             </p>
           )}
-          <div className={`detail-headline${item.checked ? ' done' : ''}`}>
-            {isUncompletable(item) ? (
-              <span className={`check p${priority} nocheck`} aria-hidden="true" />
-            ) : (
+          {/* Said next to the title, not only in the breadcrumb, where it was easy
+              to miss that the task is a subtask at all (#339). */}
+          {ancestors.length > 0 && (
+            <p className="subtaskof">
+              <Icon name="subtask" size="sm" />
+              {t('detail.subtaskOf')}
+              <button className="crumblink" onClick={() => onOpen(ancestors[ancestors.length - 1].id)}>
+                {plainTitle(ancestors[ancestors.length - 1].content)}
+              </button>
+            </p>
+          )}
+          <div className={`detail-headline${item.checked ? ' done' : ''}`} data-uncompletable={isUncompletable(item) ? '' : undefined}>
+            {!isUncompletable(item) && (
               <span
                 className={`check p${priority}`}
                 role="checkbox"
                 aria-checked={item.checked}
                 aria-label={t('task.complete')}
                 tabIndex={0}
-                onClick={() => void toggleTask(item.id)}
+                onClick={() => { completionTick(item); void toggleTask(item.id); }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
+                    completionTick(item);
                     void toggleTask(item.id);
                   }
                 }}
@@ -756,6 +906,7 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
             )}
 
             <div className="detail-content">
+              <div className={editingTitle ? "detail-edit-surface is-editing" : "detail-edit-surface"} onKeyDownCapture={(event) => { if (editingTitle) editSurfaceKeys(event, titleRef.current); }}>
               {/* A title with a link in it reads as it does in the list, "Title (video)",
                   and the Markdown is only shown once it is clicked to be edited. */}
               {links.length > 0 && !editingTitle && !titleDirty ? (
@@ -766,12 +917,18 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                   aria-label={t('detail.title')}
                   onClick={(e) => {
                     if ((e.target as Element).closest('a[href]')) return;
+                    setTitle(item.content);
+                    setRefusals(savedRefusals(item.content, snapshot, naturalDates, dateFormat, locale));
                     setEditingTitle(true);
+                    setEditingDescription(true);
                   }}
                   onKeyDown={(e) => {
                     if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                       e.preventDefault();
-                      setEditingTitle(true);
+                      setTitle(item.content);
+                    setRefusals(savedRefusals(item.content, snapshot, naturalDates, dateFormat, locale));
+                    setEditingTitle(true);
+                    setEditingDescription(true);
                     }
                   }}
                   dangerouslySetInnerHTML={{ __html: renderTitle(displayTaskContent(item)) }}
@@ -784,10 +941,18 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                 <TaskNameField
                   value={title}
                   onChange={setTitle}
-                  onSubmit={() => { commitTitle(); setEditingTitle(false); }}
-                  onCancel={() => { cancelTitle(); setEditingTitle(false); }}
-                  onBlur={() => setEditingTitle(false)}
-                  autoFocus={editingTitle}
+                  onSubmit={commitTitle}
+                  onCancel={cancelTitle}
+                  onFocus={() => {
+                    setEditingTitle(true);
+                    setEditingDescription(true);
+                    if (isUncompletable(item) && title === displayTaskContent(item)) {
+                      setTitle(item.content);
+                      setRefusals(savedRefusals(item.content, snapshot, naturalDates, dateFormat, locale));
+                    }
+                  }}
+                  onBlur={() => {}}
+                  autoFocus={editingTitle && !focusDescription}
                   placeholder={t('detail.title')}
                   ariaLabel={t('detail.title')}
                   snapshot={snapshot}
@@ -798,31 +963,6 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                   fieldClassName="titlefield"
                   fieldRef={titleRef}
                 />
-              )}
-
-              {titleDirty && (
-                <div className="titleactions">
-                  {/* The action runs on `click`, which is what a mouse press and
-                      Enter or Space on a focused button both send (#145). It
-                      used to run on `mousedown`, which the keyboard never
-                      sends, so the buttons did nothing for anyone tabbing to
-                      them. The mouse-down is only kept to stop the field
-                      losing its caret before the click lands. */}
-                  <button
-                    className="btn sm"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={cancelTitle}
-                  >
-                    {t('common.cancel')}
-                  </button>
-                  <button
-                    className="btn sm primary"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={commitTitle}
-                  >
-                    {t('common.save')}
-                  </button>
-                </div>
               )}
 
               {/* Where the checklist's progress is read: with the description it
@@ -838,10 +978,12 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                 <DescriptionEditor
                   value={description}
                   onChange={setDescription}
-                  onCommit={commitDescription}
+                  onCommit={commitTitle}
+                  onCancel={cancelTitle}
+                  commitOnBlur={false}
                   placeholder={t('detail.descriptionPlaceholder')}
                   ariaLabel={t('detail.description')}
-                  autoFocus
+                  autoFocus={focusDescription}
                 />
               ) : (
                 /* Not a <button>: the description holds links, and a link
@@ -870,20 +1012,46 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                   {item.description ? (
                     <DescriptionView value={item.description} onToggle={tickChecklist} />
                   ) : (
-                    t('detail.descriptionPlaceholder')
+                    <><Icon name="list" size="sm" /> {t('detail.description')}</>
                   )}
                 </div>
               )}
+              </div>
+              {editingTitle && (
+                <div className="titleactions">
+                  {/* The action runs on `click`, which is what a mouse press and
+                      Enter or Space on a focused button both send (#145). It
+                      used to run on `mousedown`, which the keyboard never
+                      sends, so the buttons did nothing for anyone tabbing to
+                      them. The mouse-down is only kept to stop the field
+                      losing its caret before the click lands. */}
+                  <button
+                    className="btn sm"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={cancelTitle}
+                  >
+                    {t('common.cancel')}
+                  </button>
+                  <button
+                    className="btn sm primary"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={commitTitle}
+                  >
+                    {t('common.save')}
+                  </button>
+                </div>
+              )}
+
             </div>
           </div>
 
           <section className="detail-section boxed">
             <h3 className="sectionlabel">
               {t('detail.subtasks')}
-              {subtasks.length > 0 && (
+              {countableSubtasks.length > 0 && (
                 <span className="count subprog">
-                  <ProgressRing done={doneSubtasks} total={subtasks.length} size="sm" />
-                  {t('task.subtaskProgress', { done: doneSubtasks, total: subtasks.length })}
+                  <ProgressRing done={doneSubtasks} total={countableSubtasks.length} size="sm" />
+                  {t('task.subtaskProgress', { done: doneSubtasks, total: countableSubtasks.length })}
                 </span>
               )}
             </h3>
@@ -892,7 +1060,6 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
 
             {addingSubtask ? (
               <TaskNameField
-                estimateOnly
                 autoFocus
                 fieldClassName="textfield subtaskfield"
                 placeholder={t('detail.addSubtask')}
@@ -906,9 +1073,9 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                   setAddingSubtask(false);
                 }}
                 snapshot={snapshot}
-                naturalDates={false}
-                refusals={[]}
-                onRefusals={() => {}}
+                naturalDates={naturalDates}
+                refusals={subtaskRefusals}
+                onRefusals={setSubtaskRefusals}
               />
             ) : (
               <button className="addline" onClick={() => setAddingSubtask(true)}>
@@ -923,33 +1090,21 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
         </div>
 
         <aside className="detail-side">
-          {/* The section belongs here with the project rather than being left
-              to the breadcrumb: this is the panel a task is edited in, and
-              where it lives was the one property it could read but not change.
-              A move, not an update — `item_update` takes neither a project nor
-              a section, so the field used to move the task on screen only. */}
-          <div className="prop" data-prop="project">
-            <PropLabel name={t('detail.project')} prop="project" />
-            <PlacementField
-              matchWidth
-              ariaLabel={t('detail.project')}
-              value={{ projectId: item.project_id, sectionId: item.section_id }}
-              onChange={(place) => void moveTask(
-                item.id,
-                place.sectionId
-                  ? { section_id: place.sectionId }
-                  : { project_id: place.projectId },
-              )}
-            />
-          </div>
-
+          {!phone && projectProp}
           <div className="prop" data-prop="start">
             <PropLabel name={t('detail.startDate')} prop="start" />
             <DateField
               withTime
               value={due ? (hasTime(item.due) ? toApiDateTime(due) : toApiDate(due)) : ''}
               label={t('detail.startDate')}
-              placeholder={t('date.pick')}
+              placeholder={horizonText ?? t('date.pick')}
+              shortcuts={taskShortcuts(t, locale, {
+                day: (date) => void moveTo({ kind: 'day', date }),
+                today: () => void moveTo({ kind: 'today' }),
+                anytime: () => void moveTo({ kind: 'anytime' }),
+                month: () => void moveTo({ kind: 'month' }),
+                someday: () => void moveTo({ kind: 'someday' }),
+              })}
               onChange={(value, how) => {
                 /* Keeps the rule. Writing the date into `due.string` is what
                    ends a series, and picking a day in a calendar is never a
@@ -966,33 +1121,35 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                 minutes: computed ? null : minutes,
                 onChange: (value) => void updateTask(item.id, { estimateMinutes: value }),
               }}
+              /* Skipping one occurrence belongs to the date, in its picker, as
+                 in the row's schedule menu (#352). */
+              skip={item.due?.is_recurring ? {
+                label: t('task.nextOccurrence'),
+                title: t('task.nextOccurrenceHint'),
+                hint: skipDate ? nextOccurrenceLabel(skipDate, locale) : undefined,
+                onSkip: () => void skipOccurrence(item.id),
+              } : undefined}
               onClearRecurrence={() => {
                 if (!item.due?.is_recurring) return;
                 void updateTask(item.id, { due: { ...item.due, string: item.due.date, is_recurring: false } });
               }}
             />
-            {/* The row's own schedule menu has offered this for a while
-                (TaskActions.tsx) — closing the panel to reach it, just to skip
-                one occurrence of the task already open, was the gap. */}
-            {item.due?.is_recurring && (
-              <button
-                type="button"
-                className="proplink"
-                title={t('task.nextOccurrenceHint')}
-                onClick={() => void skipOccurrence(item.id)}
-              >
-                <Icon name="repeat" size="sm" />
-                {t('task.nextOccurrence')}
-              </button>
-            )}
           </div>
 
+          {/* On a phone the properties other than the date are one row of chips, as in
+              the composer; on a wide screen this wrapper draws nothing and they are the
+              rows they always were, project first (#294). */}
+          <div className="propchips">
           <div className="prop" data-prop="deadline">
             <PropLabel name={t('detail.deadline')} prop="deadline" />
             <DateField
+              premiumDeadline
+              upgradeSource="task-detail-deadline"
               value={deadline ? toApiDate(deadline) : ''}
               label={t('detail.deadline')}
-              placeholder={t('date.pick')}
+              /* The property's name is not drawn on a phone, where it is a chip:
+                 an empty chip has to say which date it is. */
+              placeholder={phone ? t('detail.deadline') : t('date.pick')}
               onChange={(value) =>
                 void updateTask(item.id, { deadline: value ? { date: value, lang: locale } : null })}
             />
@@ -1000,30 +1157,58 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
 
           <div className="prop" data-prop="estimate">
             <PropLabel name={t('detail.estimate')} prop="estimate" />
-            {/* The same field as everywhere else, so the unit is always beside
-                the number instead of being left to the reader to infer. */}
-            <EstimateField
+            {/* The same face as the date, the deadline and the project beside it; the chooser is the
+                one the row's menu opens, with the usual durations and a field for the others. */}
+            <DurationField
               minutes={computed ? null : minutes}
+              pendingWrites={pendingWrites}
               placeholder={
                 computed && minutes !== null
                   ? `${formatDuration(minutes, locale)} · ${t('task.computedEstimate')}`
-                  : t('task.estimatePlaceholder')
+                  : t('task.estimateChoose')
               }
-              onCommit={(value) =>
-                void updateTask(item.id, { estimateMinutes: value })}
+              onCommit={async (value) => {
+                await updateTask(item.id, { estimateMinutes: value });
+                const state = useStore.getState();
+                const saved = state.snapshot.items[item.id];
+                if (!saved || effectiveEstimate(saved, () => []).minutes !== value) return 'failed';
+                return state.pendingCount > 0 ? 'pending' : 'accepted';
+              }}
             />
           </div>
 
           <div className="prop" data-prop="priority">
             <PropLabel name={t('detail.priority')} prop="priority" />
-            <div className="priopills" role="radiogroup" aria-label={t('detail.priority')}>
+            {/* One chip on a phone, as in the composer: four pills would be most of the row. */}
+            {phone ? (
+              <Select
+                variant="chip"
+                label={t('detail.priority')}
+                ariaLabel={t('detail.priority')}
+                chipIcon={<Icon name="flag" size="sm" style={{ color: `var(--p${priority})` }} />}
+                tint={`var(--p${priority})`}
+                value={String(priority)}
+                onChange={(next) => void updateTask(item.id, { priority: toTodoistPriority(Number(next) as 1 | 2 | 3 | 4) })}
+                options={([1, 2, 3, 4] as const).map((p) => ({ value: String(p), label: `P${p}` }))}
+              />
+            ) : (
+            <div className="priopills" data-priority={priority} role="radiogroup" aria-label={t('detail.priority')}>
               {([1, 2, 3, 4] as const).map((p) => (
                 <button
                   key={p}
                   type="button"
                   role="radio"
                   aria-checked={priority === p}
+                  tabIndex={priority === p ? 0 : -1}
                   className={`priopill p${p}`}
+                  onKeyDown={(event) => {
+                    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+                    event.preventDefault();
+                    const direction = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1;
+                    const next = ((p - 1 + direction + 4) % 4 + 1) as 1 | 2 | 3 | 4;
+                    void updateTask(item.id, { priority: toTodoistPriority(next) });
+                    event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`.priopill.p${next}`)?.focus();
+                  }}
                   onClick={() => void updateTask(item.id, { priority: toTodoistPriority(p) })}
                 >
                   <Icon name="flag" size="sm" />
@@ -1031,22 +1216,16 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                 </button>
               ))}
             </div>
+            )}
           </div>
 
           {/* Only where somebody else is in the project: elsewhere there is
               nobody to give it to. */}
-          {assignees(snapshot, item.project_id).length > 0 && (
+          {(assignees(snapshot, item.project_id).length > 0 || item.responsible_uid) && (
             <div className="prop" data-prop="assignee">
               <span className="proplabel">{t('detail.assignee')}</span>
-              <Select
-                value={item.responsible_uid ?? ''}
-                ariaLabel={t('detail.assignee')}
-                onChange={(next) => void assignTask(item.id, next || null)}
-                options={[
-                  { value: '', label: t('detail.unassigned') },
-                  ...assignees(snapshot, item.project_id).map((person) => ({ value: person.id, label: person.name })),
-                ]}
-              />
+              <AssigneeField projectId={item.project_id} value={item.responsible_uid}
+                onChange={(next) => void assignTask(item.id, next)} />
             </div>
           )}
 
@@ -1054,6 +1233,7 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
             <span className="prophead">
               <PropLabel name={t('detail.labels')} prop="tags" />
               <button
+                ref={tagsButton}
                 className="propadd"
                 aria-label={t('composer.labels')}
                 title={t('composer.labels')}
@@ -1068,24 +1248,26 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
             </span>
 
             <div className="pills">
-              {visibleLabels.length === 0 && <span className="psub">{t('common.none')}</span>}
+              {visibleLabels.length === 0 && <span className="psub">{t('detail.noTags')}</span>}
               {visibleLabels.map((label) => {
                 const known = Object.values(snapshot.labels).find((l) => l.name === label);
                 return (
-                  <button
-                    key={label}
-                    /* Drawn like a list row's tag (#25). */
-                    className="pill tagpill"
-                    style={markerStyle(known?.color)}
-                    title={t('detail.labels')}
-                    onClick={() =>
-                      void updateTask(item.id, { labels: item.labels.filter((l) => l !== label) })
-                    }
-                  >
+                  /* A real chip (#408): the tag's colour and glyph, its name cut
+                     cleanly when long, and its own button to take it off this
+                     task. The tag itself is never deleted from here. */
+                  <span key={label} className="pill tagpill" style={markerStyle(known?.color)}>
                     <Icon name="tag" size="sm" />
-                    <span>{label}</span>
-                    <Icon name="close" size="sm" />
-                  </button>
+                    <span className="tagname" title={label}>{label}</span>
+                    <button
+                      type="button"
+                      className="tagremove"
+                      aria-label={t('composer.removeTag', { name: label })}
+                      title={t('composer.removeTag', { name: label })}
+                      onClick={() => void updateTask(item.id, { labels: item.labels.filter((l) => l !== label) })}
+                    >
+                      <Icon name="close" size="sm" />
+                    </button>
+                  </span>
                 );
               })}
             </div>
@@ -1097,7 +1279,7 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
                 aria-label={t('composer.labels')}
                 /* The tags property sits at the foot of a scrolling panel, so
                    the list it opens can land below the fold. Bring it up. */
-                ref={(node) => node?.scrollIntoView({ block: 'nearest' })}
+                ref={(node) => { tagsPanel.current = node; node?.scrollIntoView({ block: 'nearest' }); }}
               >
                 <div className="pickersearch">
                   <Icon name="search" size="sm" />
@@ -1138,6 +1320,8 @@ export function TaskDetail({ taskId, onClose, onOpen }: TaskDetailProps) {
             )}
           </div>
 
+          {phone && projectProp}
+          </div>
         </aside>
       </div>
     </Overlay>

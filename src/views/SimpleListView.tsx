@@ -1,10 +1,20 @@
+import { EmptyState } from '@/components/EmptyState';
+import { stepLabel, type Step } from '@/domain/steps';
+import { filterRoots } from '@/domain/filterSelection';
+import { pageClass } from '@/domain/pageLayout';
+import { CalendarSurface } from '@/components/CalendarSurface';
+import { InsightsButton } from '@/components/InsightsButton';
+import { LabelTitle } from '@/components/LabelTitle';
 import { HireNote } from '@/components/HireNote';
 import { useMemo, useState } from 'react';
 import { ProjectMenu } from '@/components/ProjectMenu';
 import { PageHeader } from '@/components/PageHeader';
 import { SubtasksProvider } from '@/components/TaskRow';
 import { DisplayMenu } from '@/components/DisplayMenu';
+import { PomodoroButton } from '@/components/PomodoroButton';
+import { MatrixSurface } from '@/components/MatrixBoard';
 import { ModeSurface } from '@/components/ModeSurface';
+import { TableSurface } from '@/components/TableSurface';
 import { TaskGroup } from '@/components/TaskGroup';
 import { Icon } from '@/components/Icon';
 import { TimePanel } from '@/components/TimePanel';
@@ -16,15 +26,15 @@ import { useTimePill } from '@/hooks/useTimePill';
 import { useData } from '@/hooks/useData';
 import { useStore } from '@/store/store';
 import { viewPrefs } from '@/store/prefs';
-import { applyFilters, pullQuick, rootItems, sortItems } from '@/store/selectors';
-import { somedayItems, hasLabel, splitDust } from '@/domain/views';
+import { applyFilters, groupRoots, labelRoots, pullQuick, sortItems } from '@/store/selectors';
+import { monthItems, somedayItems, splitDust } from '@/domain/views';
 import { summariseLoad } from '@/domain/load';
 import type { TranslationKey } from '@/i18n';
-import type { Item } from '@/domain/types';
+import { type Item, monthLabel } from '@/domain/types';
 import type { DropTarget, RowOrder, TaskPlacement } from '@/domain/dnd';
 
 interface SimpleListViewProps {
-  kind: 'someday' | 'inbox' | 'label' | 'filter';
+  kind: 'month' | 'someday' | 'inbox' | 'label' | 'filter';
   labelName?: string;
   /** The saved filter a `filter` page shows. */
   filterId?: string;
@@ -68,7 +78,7 @@ function SimpleListBody({
     ? Object.values(useStore.getState().snapshot.projects).find((p) => p.inbox_project && !p.is_deleted)
     : undefined;
   const timePill = useTimePill();
-  const { snapshot, items, childrenOf: allChildrenOf } = useData();
+  const { snapshot, items, childrenOf: allChildrenOf } = useData(viewKeyOf({ kind, labelName, filterId }));
   const prefs = useStore((s) => s.prefs);
   const [filterSheet, setFilterSheet] = useState<FilterSheetTarget>(null);
   const viewKey = viewKeyOf({ kind, labelName, filterId });
@@ -90,16 +100,17 @@ function SimpleListBody({
       : allChildrenOf),
     [kind, allChildrenOf, matched],
   );
-  const filterPool = (ids: string[]): Item[] => ids
-    .map((id) => snapshot.items[id])
-    .filter((item): item is Item => Boolean(item) && !item.checked && !item.is_deleted
-      && !(item.parent_id && matched.has(item.parent_id)));
+  const filterPool = (ids: string[]): Item[] => filterRoots(ids, snapshot.items);
 
   const pool0 = useMemo(() => {
-    const roots = rootItems(items);
+    const subtasks = current.filters.showSubtasks;
+    /* A subtask is drawn on its own as a task is, and under its parent as well (#405). */
+    const roots = groupRoots(items, current.group === 'none' && kind === 'inbox' ? 'section' : current.group, subtasks);
     let selection: Item[];
 
-    if (kind === 'someday') {
+    if (kind === 'month') {
+      selection = monthItems(roots);
+    } else if (kind === 'someday') {
       selection = somedayItems(roots);
     } else if (kind === 'inbox') {
       const inboxId = snapshot.user?.inbox_project_id;
@@ -109,12 +120,12 @@ function SimpleListBody({
       selection = filterPool(filterResult.parts?.flatMap((part) => part.ids) ?? [])
         .filter((item) => !seen.has(item.id) && Boolean(seen.add(item.id)));
     } else {
-      selection = labelName ? roots.filter((i) => hasLabel(i, labelName)) : [];
+      selection = labelName ? labelRoots(items, labelName, snapshot, current.group, subtasks) : [];
     }
 
     return selection;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, kind, labelName, snapshot, filterResult.parts, matched]);
+  }, [items, kind, labelName, snapshot, filterResult.parts, matched, current.group, current.filters.showSubtasks]);
   const scoped = useMemo(
     () => applyFilters(pool0, current.filters, snapshot, childrenOf),
     [pool0, current.filters, snapshot, childrenOf],
@@ -134,7 +145,7 @@ function SimpleListBody({
   const split = useMemo(
     /* A filter shows what Todoist's query returns and nothing else, so its
        tasks stay in the lists the query draws rather than leaving for Quick. */
-    () => kind === 'filter' || (current.mode === 'board' && current.group !== 'none')
+    () => current.mode === 'table' || kind === 'filter' || (current.mode === 'board' && current.group !== 'none')
       ? { quick: [], rest: scoped }
       : pullQuick(scoped, prefs.showQuickGroup, current.sort, childrenOf, order, snapshot),
     [kind, scoped, current.mode, current.group, current.sort, prefs.showQuickGroup, childrenOf, order, snapshot],
@@ -144,7 +155,7 @@ function SimpleListBody({
      first unless the Display sort asks for something else. */
   const dustKept = useStore((s) => s.dustKept);
   const dustSplit = useMemo(() => {
-    if (kind !== 'someday' || !prefs.showDustGroup || current.mode === 'board') {
+    if (kind !== 'someday' || !prefs.showDustGroup || (current.mode === 'board' || current.mode === 'table')) {
       return { dust: [], rest: split.rest };
     }
     const { dust, rest } = splitDust(split.rest, {
@@ -177,12 +188,16 @@ function SimpleListBody({
   const inboxId = snapshot.user?.inbox_project_id;
   const dropTarget: DropTarget | undefined = kind === 'filter'
     ? undefined
+    : kind === 'month'
+    ? { kind: 'month' }
     : kind === 'someday'
     ? { kind: 'someday' }
     : kind === 'inbox'
       ? (inboxId ? { kind: 'project', projectId: inboxId } : undefined)
       : (labelName ? { kind: 'label', label: labelName } : undefined);
-  const addition = kind === 'someday' || kind === 'filter'
+  const addition = kind === 'month'
+    ? { labels: [monthLabel()] }
+    : kind === 'someday' || kind === 'filter'
     ? {}
     : kind === 'inbox'
       ? { projectId: inboxId }
@@ -197,6 +212,7 @@ function SimpleListBody({
      is a range, and "under 15 minutes" is not a number the composer can be
      opened with. */
   const addToGroup = (key: string): (() => void) | undefined => {
+    if (current.group === 'step') return () => onAddTaskTo({ ...addition, labels: [...(addition.labels ?? []), stepLabel(key as Step)] });
     if (current.group === 'none') return () => onAddTaskTo(addition);
     if (current.group === 'project') return () => onAddTaskTo({ ...addition, projectId: key });
     if (current.group === 'label' && key !== 'none') {
@@ -242,29 +258,29 @@ function SimpleListBody({
   const hireNoteOpen = useStore((s) => s.hireNote);
   const commaFilter = kind === 'filter' && (filterResult.parts?.length ?? 0) > 1
     && current.mode === 'list' && current.group === 'none';
+  const commaBoard = kind === 'filter' && (filterResult.parts?.length ?? 0) > 1
+    && current.mode === 'board' && current.group === 'none';
   const flatList = !commaFilter && !(kind === 'filter' && (filterResult.error || !filter))
     && current.mode === 'list' && (current.group === 'none' || scoped.length === 0);
   const hireInList = commaFilter || flatList
     || (current.mode === 'list' && !(kind === 'filter' && (filterResult.error || !filter)));
 
   return (
-    <div className="page">
+    <div className={pageClass(current)}>
       <PageHeader
         hireNote={!hireInList}
-        title={filter ? <FilterTitle filter={filter} /> : title}
+        title={filter ? <FilterTitle filter={filter} /> : kind === 'label' ? <LabelTitle name={title} /> : title}
         subtitle={filter ? <FilterDescription filter={filter} /> : undefined}
         actions={
           <>
+            <PomodoroButton />
             <DisplayMenu
               viewKey={viewKey}
               pageItems={pool0}
-              modes={['list', 'board']}
-              groups={['none', 'project', 'priority', 'label', 'estimate']}
+              modes={kind === 'label' || kind === 'filter' || kind === 'inbox' ? ['list', 'board', 'table', 'calendar', 'matrix'] : ['list', 'board', 'table', 'calendar']}
+              groups={['none', 'project', 'priority', 'label', 'step', 'estimate', 'day', 'month', 'year']}
             />
-            <button className="btn accent" onClick={onInsights}>
-              <Icon name="trend" />
-              {t('toolbar.insights')}
-            </button>
+            <InsightsButton onClick={onInsights} />
             {filter && <FilterMenu filter={filter} onEdit={() => setFilterSheet({ mode: 'edit', filterId: filter.id })} />}
             {inboxProject && (
               <span className="pmenu-wrap">
@@ -298,12 +314,12 @@ function SimpleListBody({
         onOpenUnestimated={load.unestimatedCount > 0 ? onUnestimated : undefined}
         time={timePill}
       />
-      <TimePanel
+      {current.mode !== 'calendar' && <TimePanel
         pageItems={scoped}
         pageLabel={title}
         onOpen={onOpen}
         onUnestimated={onUnestimated}
-      />
+      />}
 
 
       {/* The query itself is in the edit sheet, not on the page, as in Todoist. */}
@@ -317,22 +333,39 @@ function SimpleListBody({
         <p className="empty filtererror" role="alert">{t('filters.refused', { reason: filterResult.error })}</p>
       )}
 
-      {/* A query with commas is several lists, one under the other, each
-          headed by its part of the query, as Todoist draws it. Grouping or a
-          board from the Display menu takes over from these. */}
-      {kind === 'filter' && (filterResult.parts?.length ?? 0) > 1
+      {/* A query with commas is several lists, one under the other. Explicit
+          grouping and board presentation still use their existing behaviour. */}
+      {current.mode === 'list' && pool0.length === 0 && !hireNoteOpen && (kind !== 'filter' || (filter && !filterResult.error && !filterResult.loading && filterResult.parts !== null)) ? (
+        <EmptyState view={kind} onAdd={kind === 'filter' ? undefined : () => onAddTaskTo(addition)} />
+      ) : current.mode === 'matrix' && !(kind === 'filter' && (filterResult.error || !filter)) ? (
+        <MatrixSurface items={scoped} childrenOf={childrenOf} sort={current.sort} showSubtasks={current.filters.showSubtasks} matrix={current.matrix} onOpen={onOpen} showProject />
+      ) : current.mode === 'calendar' && !(kind === 'filter' && (filterResult.error || !filter)) ? (
+        <CalendarSurface key={viewKey} viewKey={viewKey} items={pool0} childrenOf={childrenOf} onOpen={onOpen} onAddTaskTo={onAddTaskTo} />
+      ) : kind === 'filter' && filter && !filterResult.error && (filterResult.parts?.length ?? 0) > 1
+        && current.mode === 'table' && current.group === 'none' ? (
+        <TableSurface viewKey={viewKey} childrenOf={childrenOf} onOpen={onOpen} groups={filterResult.parts!.map((part) => {
+          const ownMatches = new Set(part.ids);
+          const partChildrenOf = (id: string) => allChildrenOf(id).filter((child) => ownMatches.has(child.id));
+          return { title: part.query, items: applyFilters(filterPool(part.ids), current.filters, snapshot, partChildrenOf),
+            childrenOf: partChildrenOf, onOpen };
+        })} />
+      ) : kind === 'filter' && (filterResult.parts?.length ?? 0) > 1
         && current.mode === 'list' && current.group === 'none' ? (
         <div className="mode">
           {lead}
           {filterResult.parts!.map((part, index) => {
-            const own = new Set(filterPool(part.ids).map((item) => item.id));
-            const shown = ordered.filter((item) => own.has(item.id));
+            const ownMatches = new Set(part.ids);
+            const partChildrenOf = (id: string) => allChildrenOf(id).filter((child) => ownMatches.has(child.id));
+            const shown = sortItems(applyFilters(filterPool(part.ids), current.filters, snapshot, partChildrenOf),
+              current.sort, partChildrenOf, order, snapshot);
             return (
               <TaskGroup
                 key={`${index}-${part.query}`}
-                title={part.query}
+                title={/^(overdue|en retard)$/i.test(part.query.trim()) ? t('filters.overdueGroup')
+                  : /^(today|aujourd’hui|aujourd'hui)$/i.test(part.query.trim()) ? t('date.today')
+                  : /^(tomorrow|demain)$/i.test(part.query.trim()) ? t('date.tomorrow') : part.query}
                 items={shown}
-                childrenOf={childrenOf}
+                childrenOf={partChildrenOf}
                 onOpen={onOpen}
                 lead={index === 0 && hireNoteOpen ? <HireNote /> : undefined}
                 keepWhenEmpty
@@ -366,11 +399,18 @@ function SimpleListBody({
       ) : (
         <ModeSurface
           items={pool}
+          viewKey={viewKey}
           lead={lead}
           firstGroupLead={hireNoteOpen ? <HireNote /> : undefined}
           /* A board with no grouping is its one column, led by Quick: blue,
              and a place to look rather than somewhere to drop. */
-          boardColumns={current.mode === 'board' && current.group === 'none'
+          boardColumns={commaBoard ? filterResult.parts!.map((part, index) => {
+            const ownMatches = new Set(part.ids);
+            const partChildrenOf = (id: string) => allChildrenOf(id).filter((child) => ownMatches.has(child.id));
+            return { id: `query-${index}`, title: part.query,
+              items: sortItems(applyFilters(filterPool(part.ids), current.filters, snapshot, partChildrenOf), current.sort, partChildrenOf, order, snapshot),
+              childrenOf: partChildrenOf };
+          }) : current.mode === 'board' && current.group === 'none'
             ? [
                 ...(split.quick.length > 0
                   ? [{ id: 'quick', title: t('group.quick'), items: split.quick, accent: 'quick' as const }]
@@ -384,7 +424,7 @@ function SimpleListBody({
           sort={current.sort}
           onOpen={onOpen}
           order={order}
-          addToGroup={addToGroup}
+          addToGroup={commaBoard ? undefined : addToGroup}
         />
       )}
       {kind === 'filter' && <FilterSheet target={filterSheet} onClose={() => setFilterSheet(null)} />}

@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useMemo, useState } from 'react';
 import { Icon } from './Icon';
-import { MarkdownEditor } from './MarkdownEditor';
+const MarkdownEditor = lazy(() => import('./MarkdownEditor').then((module) => ({ default: module.MarkdownEditor })));
 import { ProgressRing } from './ProgressRing';
 import { useT } from '@/hooks/useT';
 import { renderInlineMarkdown, renderMarkdown } from '@/domain/markdown';
@@ -121,6 +121,8 @@ interface DescriptionEditorProps {
   onChange: (next: string) => void;
   /** The caret left the editor, or Escape / ⌘↵ was pressed: save what is here. */
   onCommit: () => void;
+  onCancel?: () => void;
+  commitOnBlur?: boolean;
   placeholder: string;
   ariaLabel: string;
   /** Put the caret in at the end when it opens. */
@@ -137,24 +139,57 @@ interface DescriptionEditorProps {
  * source of truth, so the words around a checklist are never rewritten.
  */
 export function DescriptionEditor({
-  value, onChange, onCommit, placeholder, ariaLabel, autoFocus = false, variant = 'detail',
+  value, onChange, onCommit, onCancel, commitOnBlur = true, placeholder, ariaLabel, autoFocus = false, variant = 'detail',
 }: DescriptionEditorProps) {
   const { t } = useT();
   const [full, setFull] = useState(false);
+  const [fallbackFocused, setFallbackFocused] = useState(false);
+  const [pendingLink, setPendingLink] = useState<{ from: number; to: number } | null>(null);
   return (
     <div className={`descedit ${variant}`}>
-      <MarkdownEditor
+      <Suspense fallback={<textarea
+        className="description-fallback"
+        aria-label={ariaLabel}
+        placeholder={placeholder}
+        value={value}
+        autoFocus={autoFocus}
+        onFocus={() => setFallbackFocused(true)}
+        onBlur={() => { setFallbackFocused(false); if (variant === 'detail' && commitOnBlur) onCommit(); }}
+        onKeyDown={(event) => {
+          if (event.key !== 'Escape' || variant === 'detail') event.stopPropagation();
+          if (variant === 'detail' && (event.key === 'Escape' || (event.key === 'Enter' && (event.metaKey || event.ctrlKey)))) {
+            event.preventDefault();
+            if (event.key === 'Escape' && onCancel) onCancel();
+            else onCommit();
+            event.currentTarget.blur();
+            return;
+          }
+          if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+            event.preventDefault();
+            setPendingLink({ from: event.currentTarget.selectionStart, to: event.currentTarget.selectionEnd });
+          }
+        }}
+        onChange={(event) => {
+          setPendingLink(null);
+          const next = event.target.value;
+          if (fitsDescription(next) || next.length <= value.length) { setFull(false); onChange(next); }
+          else setFull(true);
+        }}
+      />}><MarkdownEditor
         variant={variant}
         value={value}
         onChange={(next) => { setFull(false); onChange(next); }}
         onCommit={onCommit}
+        onCancel={onCancel}
+        commitOnBlur={commitOnBlur}
         placeholder={placeholder}
         ariaLabel={ariaLabel}
-        autoFocus={autoFocus}
+        autoFocus={autoFocus || fallbackFocused}
+        initialLinkSelection={pendingLink}
         removable
         accept={(next, previous) => fitsDescription(next) || next.length <= previous.length}
         onRefused={() => setFull(true)}
-      />
+      /></Suspense>
       {full && <p className="checkfull" role="alert">{t('checklist.full')}</p>}
     </div>
   );

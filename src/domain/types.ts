@@ -33,6 +33,8 @@ export interface TodoistDuration {
 }
 
 export interface Item {
+  /** A local, read-only future occurrence; never persisted or sent to Todoist. */
+  projection?: { sourceId: string; date: string };
   id: string;
   user_id: string;
   project_id: string;
@@ -50,6 +52,8 @@ export interface Item {
   order_key?: string | null;
   day_order: number;
   collapsed: boolean;
+  /** The same flag as Todoist's sync names it; `collapsed` is the REST spelling. */
+  is_collapsed?: boolean;
   checked: boolean;
   is_deleted: boolean;
   added_at: string | null;
@@ -59,7 +63,21 @@ export interface Item {
   note_count?: number;
 }
 
+/** Native Todoist team folder, distinct from a project. */
+export interface Folder {
+  id: string;
+  name: string;
+  workspace_id: string;
+  child_order: number;
+  default_order?: number;
+  default_order_key?: string | null;
+  is_deleted?: boolean;
+}
+
 export interface Project {
+  is_shared?: boolean;
+  shared?: boolean;
+  can_assign_tasks?: boolean;
   id: string;
   name: string;
   description?: string;
@@ -79,7 +97,13 @@ export interface Project {
    * as far as Todoist documents it; any other value is kept and shown as it comes.
    */
   access?: { visibility?: string; configuration?: Record<string, unknown> } | null;
-  /** Todoist folders are projects that hold others rather than tasks. */
+  /** What the signed-in user is in this project: `CREATOR`, `ADMIN`, `READ_WRITE`… */
+  role?: string;
+  folder_id?: string | null;
+  /** When the project was made, and, for an archived workspace project, when it was archived. */
+  created_at?: string;
+  archived_date?: string;
+  /** Legacy/demo folder represented as a project. */
   is_folder?: boolean;
   collapsed?: boolean;
 }
@@ -132,6 +156,8 @@ export interface Filter {
 }
 
 export interface Workspace {
+  is_deleted?: boolean;
+  is_archived?: boolean;
   id: string;
   name: string;
   logo_big?: string | null;
@@ -141,6 +167,7 @@ export interface Workspace {
 
 /** Who a project is shared with, and whether they have said yes. */
 export interface CollaboratorState {
+  is_deleted?: boolean;
   project_id: string;
   user_id: string;
   /** `active` and `invited` are the ones that matter here; Todoist also reports who declined or left. */
@@ -153,6 +180,7 @@ export interface Collaborator {
   email: string;
   full_name: string;
   image_id: string | null;
+  avatar_big?: string | null;
 }
 
 /**
@@ -228,6 +256,7 @@ export interface TodoistUser {
 
 /** A completed task as returned by the completed-tasks endpoints. */
 export interface CompletedItem {
+  responsible_uid?: string | null;
   id: string;
   task_id?: string;
   user_id: string;
@@ -244,6 +273,8 @@ export interface CompletedItem {
 
 /** Everything the app keeps about the account, kept in memory and mirrored to IndexedDB. */
 export interface Snapshot {
+  /** Optional for snapshots saved before native team folders were supported. */
+  folders?: Record<string, Folder>;
   items: Record<string, Item>;
   projects: Record<string, Project>;
   sections: Record<string, Section>;
@@ -258,6 +289,7 @@ export interface Snapshot {
   notes: Record<string, Note>;
   reminders: Record<string, Reminder>;
   user: TodoistUser | null;
+  completedProjectCounts?: Record<string, number>;
   syncToken: string;
   syncedAt: number | null;
 }
@@ -298,6 +330,11 @@ export const isUncompletable = (item: Pick<Item, 'content'>): boolean =>
 export const displayTaskContent = (item: Pick<Item, 'content'>): string =>
   isUncompletable(item) ? item.content.slice(UNCOMPLETABLE_PREFIX.length) : item.content;
 
+/** Toggle the same marker Todoist uses, without changing the displayed title. */
+export const toggleUncompletableContent = (item: Pick<Item, 'content'>): string =>
+  isUncompletable(item) ? displayTaskContent(item) : UNCOMPLETABLE_PREFIX + item.content;
+
+
 /** The technical labels the product reads. These are never translated. */
 export const SYSTEM_LABELS = {
   quick: 'quick',
@@ -306,6 +343,8 @@ export const SYSTEM_LABELS = {
 } as const;
 
 export const DEFAULT_WEEK_LABEL = 'week';
+/** The month's horizon: tasks for this month with no set day. Renamable, like the week's. */
+export const DEFAULT_MONTH_LABEL = 'thismonth';
 
 /**
  * The tag that means "committed to this week, but to no particular day".
@@ -331,6 +370,21 @@ export const setWeekLabel = (name: string): void => {
   weekLabelName = name.trim() || DEFAULT_WEEK_LABEL;
 };
 
+let monthLabelName: string = DEFAULT_MONTH_LABEL;
+
+export const monthLabel = (): string => monthLabelName;
+
+export const setMonthLabel = (name: string): void => {
+  monthLabelName = name.trim() || DEFAULT_MONTH_LABEL;
+};
+
+/** The horizon tags a date replaces: the week's (whatever it is called) and `later`. */
+export const withoutHorizons = (labels: string[]): string[] =>
+  labels.filter((l) => {
+    const name = l.toLowerCase();
+    return name !== weekLabelName.toLowerCase() && name !== monthLabelName.toLowerCase();
+  });
+
 export const ESTIMATE_PREFIX = 'est-';
 
 /** The bucket a task falls into, decided by the display-priority rules in the spec. */
@@ -342,11 +396,13 @@ export type ViewId =
   /** Today on its own, when the sidebar is set to separate it from the week. */
   | 'today'
   | 'upcoming'
+  | 'month'
   | 'someday'
   | 'review'
   | 'dashboard'
   | 'settings'
   | 'project'
+  | 'workspace'
   | 'label'
   | 'labels'
   /** One saved filter, by id. */
@@ -354,11 +410,25 @@ export type ViewId =
   /** Every saved filter, to open or star. */
   | 'filters'
   | 'matrix'
-  | 'insights';
+  | 'insights'
+  | 'search';
 
-export type DisplayMode = 'list' | 'board' | 'focus';
+export type DisplayMode = 'list' | 'board' | 'focus' | 'calendar' | 'table' | 'matrix';
+
+export interface CalendarPrefs {
+  presentation: '3-days' | 'week' | 'month';
+  futureOccurrences: boolean;
+  completed: boolean;
+  coloration: 'priority' | 'project' | 'tag';
+  /**
+   * Where the No date panel takes its tasks from (#429): the page the
+   * calendar belongs to (`view`) or `all`. Kept per view, like the rest.
+   */
+  undatedSource?: 'view' | 'all';
+}
 
 export type GroupKey =
+  | 'assignee'
   /** What the page groups by when the user has chosen nothing: sections in a
    *  project, the fixed week layout in My week, flat elsewhere. */
   | 'none'
@@ -366,17 +436,24 @@ export type GroupKey =
   | 'day'
   | 'week'
   | 'month'
+  | 'year'
   | 'workspace'
   | 'project'
   | 'section'
   | 'priority'
   | 'label'
-  | 'estimate';
+  | 'estimate'
+  | 'step';
 
 export type SortKey =
+  | 'smart'
+  | 'assignee'
   | 'manual'
   | 'priority'
   | 'due'
+  | 'deadline'
+  | 'project'
+  | 'description'
   | 'added-desc'
   | 'added-asc'
   | 'alphabetical'
@@ -385,6 +462,8 @@ export type SortKey =
   | 'label';
 
 export interface ViewFilters {
+  /** null = everyone, [] = nobody; @me and @unassigned are stable account-relative tokens. */
+  assignees?: string[] | null;
   workspaces: string[];
   projects: string[];
   labels: string[];
@@ -397,7 +476,9 @@ export interface ViewFilters {
   showCompleted: boolean;
 }
 
-export const defaultFilters = (): ViewFilters => ({
+export const defaultFilters = (viewKey?: string): ViewFilters => ({
+  assignees: viewKey && !viewKey.startsWith('project:') && !viewKey.startsWith('filter:')
+    ? ['@me', '@unassigned'] : null,
   workspaces: [],
   projects: [],
   labels: [],
@@ -408,7 +489,34 @@ export const defaultFilters = (): ViewFilters => ({
   showCompleted: false,
 });
 
+export type TableColumn = 'title' | 'date' | 'deadline' | 'priority' | 'estimate' | 'labels' | 'description' | 'project' | 'assignee';
+
+/**
+ * A page's own matrix settings (#450). What it leaves out follows the Matrix
+ * page, so a page only ever holds what the user changed on it.
+ */
+export interface MatrixOverrides {
+  urgent?: ('overdue' | 'today' | 'tomorrow' | 'after-tomorrow' | 'next-seven' | 'week'
+    )[];
+  important?: (1 | 2 | 3 | 4)[];
+  layout?: 'list' | 'matrix';
+}
+
 export interface ViewPrefs {
+  /** Set only when the user changed the matrix rules or layout on this page. */
+  matrix?: MatrixOverrides;
+  tableColumns?: TableColumn[];
+  /** Every column, the title included, shown or not, in the order Display lists them: a column switched on again returns to its place. */
+  tableOrder?: TableColumn[];
+  /** Widths the user pulled, in pixels. A column absent from here has its default width. */
+  tableWidths?: Partial<Record<TableColumn, number>>;
+  /** Long titles and descriptions run over several lines instead of being cut (#299). */
+  tableWrap?: boolean;
+  tableColoration?: 'none' | 'priority' | 'date' | 'project';
+  tableDescending?: boolean;
+  /** A list keeps a centred reading width unless this is true: then it takes the whole page. */
+  fullWidth?: boolean;
+  calendar?: CalendarPrefs;
   mode: DisplayMode;
   group: GroupKey;
   sort: SortKey;
@@ -446,7 +554,8 @@ export const defaultViewPrefs = (viewKey?: string): ViewPrefs => ({
   mode: 'list',
   group: defaultGroup(viewKey),
   /* Upcoming is read in time order: by date (then Todoist's own order within
-     a day) inside each day, week or month (#98). */
-  sort: viewKey === 'upcoming' ? 'due' : 'priority',
-  filters: defaultFilters(),
+     a day) inside each day, week or month (#98). The matrix keeps the order it
+     always had, date then priority, and lets it be changed (#447). */
+  sort: viewKey === 'upcoming' ? 'due' : viewKey === 'matrix' ? 'smart' : 'priority',
+  filters: defaultFilters(viewKey),
 });

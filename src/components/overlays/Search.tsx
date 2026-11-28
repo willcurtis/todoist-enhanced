@@ -1,3 +1,4 @@
+import { AssigneeBadge } from '../AssigneeBadge';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Overlay } from './Overlay';
 import { Icon, type IconName } from '../Icon';
@@ -6,7 +7,10 @@ import { useData } from '@/hooks/useData';
 import { navigate } from '@/hooks/useRoute';
 import { markerStyle } from '@/domain/colors';
 import { toDisplayPriority } from '@/domain/types';
+import { foldSearch as fold, searchRank } from '@/domain/search';
 import { useStore } from '@/store/store';
+import { readProjectIcon } from '@/domain/projectIcons';
+import { ProjectIcon } from '../ProjectIcon';
 
 interface SearchProps {
   open: boolean;
@@ -22,10 +26,6 @@ interface SearchProps {
   seed?: string;
 }
 
-/** Accents set aside, so "reglages" finds "Réglages". */
-const fold = (text: string): string =>
-  text.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-
 /** One row of the result list, whatever kind of thing it points at. */
 interface Hit {
   key: string;
@@ -33,6 +33,7 @@ interface Hit {
   marker?: ReactNode;
   title: string;
   detail?: string;
+  assigneeId?: string | null;
   run: () => void;
 }
 
@@ -50,11 +51,11 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
   const eisenhowerEnabled = useStore((s) => s.prefs.eisenhowerEnabled);
   const setPrefs = useStore((s) => s.setPrefs);
   const [query, setQuery] = useState('');
-  const [cursor, setCursor] = useState(0);
+  const [cursor, setCursor] = useState(-1);
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (open) { setQuery(seed); setCursor(0); }
+    if (open) { setQuery(seed); setCursor(-1); }
     /* `seed` deliberately left out: it is read at the moment of opening, and
        nothing that changes it afterwards should retype the field under
        somebody's hands. */
@@ -75,6 +76,7 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
       { key: 'go-inbox', icon: 'inbox', title: t('nav.inbox'), run: go(() => navigate('inbox')) },
       { key: 'go-today', icon: 'calendar', title: t('nav.today'), run: go(() => navigate('today')) },
       { key: 'go-week', icon: 'week', title: t('nav.week'), run: go(() => navigate('week')) },
+      { key: 'go-later', icon: 'calendar', title: t('nav.month'), run: go(() => navigate('month')) },
       { key: 'go-upcoming', icon: 'upcoming', title: t('nav.upcoming'),
         run: go(() => navigate('upcoming')) },
       { key: 'go-someday', icon: 'someday', title: t('nav.someday'),
@@ -111,14 +113,7 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
        the beginning of one of its words, anywhere in it. Everything found is
        ranked on this one scale, whatever kind of thing it is, so the best
        answer is first rather than the first kind of answer. */
-    const rank = (name: string, ...others: string[]): number => {
-      const text = fold(name);
-      if (text === q) return 0;
-      if (text.startsWith(q)) return 1;
-      if (text.split(/[\s/_-]+/).some((word) => word.startsWith(q))) return 2;
-      if (text.includes(q)) return 3;
-      return others.some((other) => fold(other).includes(q)) ? 4 : -1;
-    };
+    const rank = (name: string, ...others: string[]) => searchRank(query, name, ...others);
 
     interface Ranked { hit: Hit; score: number }
     const found: Ranked[] = [];
@@ -166,6 +161,7 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
         score,
         hit: {
           key: `task-${item.id}`,
+          assigneeId: item.responsible_uid,
           /* The list row's own checkbox, priority colour and all, not clickable (#15). */
           marker: <span className={`check p${toDisplayPriority(item.priority)} search-check`} aria-hidden="true" />,
           title: item.content,
@@ -180,10 +176,13 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
       const score = rank(project.name);
       if (score < 0) continue;
       found.push({
-        score,
+        /* A project beats a task that matches just as well: reaching one is
+           what the palette is most often used for (#358). */
+        score: score - 0.5,
         hit: {
           key: `project-${project.id}`,
-          marker: <span className="hash" style={markerStyle(project.color)}>#</span>,
+          /* The project's own picture, as in the sidebar and the results page. */
+          marker: <span className="hash" style={markerStyle(project.color)}>{project.inbox_project ? <Icon name="inbox" size="sm" /> : readProjectIcon(project.description) ? <ProjectIcon iconId={readProjectIcon(project.description)!} size="sm" /> : '#'}</span>,
           title: project.name,
           run: go(() => navigate('project', project.id)),
         },
@@ -195,7 +194,7 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
       const score = rank(label.name);
       if (score < 0) continue;
       found.push({
-        score,
+        score: score - 0.5,
         hit: {
           key: `label-${label.id}`,
           icon: 'tag',
@@ -214,7 +213,7 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
   }, [query, items, snapshot, includeSections, onOpen, onClose, destinations]);
 
   // A new query invalidates wherever the cursor was.
-  useEffect(() => { setCursor(0); }, [query]);
+  useEffect(() => { setCursor(-1); }, [query]);
 
   // Keep the row under the cursor on screen while the arrows move it.
   useEffect(() => {
@@ -226,22 +225,24 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
   const empty = query.trim() !== '' && hits.length === 0;
 
   const onKeyDown = (event: React.KeyboardEvent) => {
-    if (hits.length === 0) return;
+
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setCursor((c) => (c + 1) % hits.length);
+      setCursor((c) => Math.min(c + 1, hits.length - 1));
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      setCursor((c) => (c - 1 + hits.length) % hits.length);
+      setCursor((c) => Math.max(-1, c - 1));
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      hits[Math.min(cursor, hits.length - 1)]?.run();
+      if (cursor === -1 && query.trim()) { navigate('search', undefined, { query: query.trim() }); onClose(); }
+      else hits[cursor]?.run();
     }
   };
 
   return (
     <Overlay open={open} onClose={onClose} label={t('nav.search')} size="search">
       <div className="searchfield">
+        <span className="searchpill">
         <Icon name="search" />
         <input
           type="search"
@@ -254,6 +255,9 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
           autoFocus
         />
         <kbd>Esc</kbd>
+        </span>
+        {/* On a phone the search is a page of its own, left with this (#293). */}
+        <button type="button" className="searchcancel" onClick={onClose}>{t('common.cancel')}</button>
       </div>
 
       <div className="sresults" ref={listRef} role="listbox">
@@ -263,13 +267,13 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
               id={hit.key}
               role="option"
               aria-selected={index === cursor}
-              onMouseEnter={() => setCursor(index)}
               onClick={hit.run}
             >
               {hit.marker ?? (hit.icon && <Icon name={hit.icon} />)}
               <span>
                 <strong>{hit.title}</strong>
                 {hit.detail && <small>{hit.detail}</small>}
+                <AssigneeBadge id={hit.assigneeId ?? null} />
               </span>
             </button>
           </div>
@@ -280,7 +284,7 @@ export function Search({ open, onClose, onOpen, seed = '' }: SearchProps) {
 
       <div className="searchfoot">
         <span><kbd>↑</kbd><kbd>↓</kbd> {t('search.hintMove')}</span>
-        <span><kbd>↵</kbd> {t('search.hintOpen')}</span>
+        <span><kbd>↵</kbd> {t(cursor === -1 ? 'search.hintAll' : 'search.hintOpen')}</span>
       </div>
     </Overlay>
   );

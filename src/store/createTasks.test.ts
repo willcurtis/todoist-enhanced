@@ -1,13 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetIdbMemory } from '@/test/idbMemory';
 
-vi.mock('@/db/idb', () => ({
-  savePrefs: vi.fn(async () => {}),
-  saveSnapshot: vi.fn(async () => {}),
-  enqueue: vi.fn(async () => {}),
-  dequeue: vi.fn(async () => {}),
-  updateQueued: vi.fn(async () => {}),
-  readQueue: vi.fn(async () => []),
-}));
+vi.mock('@/db/idb', async () => (await import('@/test/idbMemory')).idbMemory());
 vi.mock('@/api/commands', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/api/commands')>()),
   sendCommands: vi.fn(),
@@ -28,6 +22,7 @@ const ok = (commands: Command[]): CommandResult => ({
 beforeEach(() => {
   vi.stubGlobal('navigator', { onLine: true });
   vi.clearAllMocks();
+  resetIdbMemory();
   sent.mockImplementation(async (_token, commands) => ok(commands));
   useStore.setState({ prefs: defaultPreferences('en'), connected: false, demo: false, snapshot: emptySnapshot(), toasts: [], undoStack: [], pendingCount: 0, syncState: 'idle' });
 });
@@ -90,5 +85,57 @@ describe('estimate writes use the selected storage', () => {
     await useStore.getState().createTask({ content: 'Free', estimateMinutes: 25 });
     expect(sent.mock.calls[0][1][0].args).toMatchObject({ labels: ['est-25'] });
     expect(sent.mock.calls[0][1][0].args).not.toHaveProperty('duration');
+  });
+});
+
+describe('assignment creation and refusal (#203)', () => {
+  function shared() {
+    const snapshot = emptySnapshot();
+    snapshot.user = { id: 'me', full_name: 'Me', inbox_project_id: 'inbox' } as NonNullable<typeof snapshot.user>;
+    snapshot.collaborators.a = { id: 'a', full_name: 'Alice', email: '', image_id: null };
+    snapshot.collaboratorStates = [{ project_id: 'p', user_id: 'a', state: 'active' }];
+    useStore.setState({ snapshot });
+    return snapshot;
+  }
+  it('writes the chosen person and real section; subtasks do not inherit an unsent assignee', async () => {
+    shared();
+    const saved = await useStore.getState().createTask({ content: 'Assigned', project_id: 'p', section_id: 's', responsible_uid: 'a', subtasks: ['Child'] });
+    expect(saved).toBe(true);
+    const commands = sent.mock.calls[0][1];
+    expect(commands[0].args).toMatchObject({ project_id: 'p', section_id: 's', responsible_uid: 'a' });
+    const tasks = Object.values(useStore.getState().snapshot.items);
+    expect(tasks.find((task) => task.content === 'Assigned')?.responsible_uid).toBe('a');
+    expect(tasks.find((task) => task.content === 'Child')?.responsible_uid).toBeNull();
+    expect(commands[1].args).not.toHaveProperty('responsible_uid');
+  });
+  it('rejects a cross-project/ineligible assignee before sending anything', async () => {
+    shared();
+    const saved = await useStore.getState().createTask({ content: 'Invalid', project_id: 'other', responsible_uid: 'a' });
+    expect(saved).toBe(false);
+    expect(sent).not.toHaveBeenCalled();
+    expect(Object.values(useStore.getState().snapshot.items)).toHaveLength(0);
+  });
+  it('reports false when the server refuses the creation, so the composer can retain its draft', async () => {
+    shared();
+    sent.mockImplementation(async (_token, commands) => ({ ...ok(commands), failures: commands.map((cmd) => ({ uuid: cmd.uuid, error: 'Forbidden' })) }));
+    const saved = await useStore.getState().createTask({ content: 'Refused', project_id: 'p', responsible_uid: 'a' });
+    expect(saved).toBe(false);
+    expect(Object.values(useStore.getState().snapshot.items)).toHaveLength(0);
+    expect(useStore.getState().toasts.length).toBeGreaterThan(0);
+  });
+  it('retains a single queued creation offline without resubmitting it', async () => {
+    shared(); vi.stubGlobal('navigator', { onLine: false });
+    expect(await useStore.getState().createTask({ content: 'Queued', project_id: 'p', responsible_uid: 'a' })).toBe(true);
+    expect(sent).not.toHaveBeenCalled();
+    expect(Object.values(useStore.getState().snapshot.items)).toHaveLength(1);
+    expect(useStore.getState().pendingCount).toBe(1);
+  });
+  it('rolls back a refused reassignment and keeps the original responsible person', async () => {
+    const snapshot = shared(); snapshot.items.task = item({ id: 'task', project_id: 'p', responsible_uid: 'me' });
+    useStore.setState({ snapshot });
+    sent.mockImplementation(async (_token, commands) => ({ ...ok(commands), failures: commands.map((cmd) => ({ uuid: cmd.uuid, error: 'Forbidden' })) }));
+    await useStore.getState().assignTask('task', 'a');
+    expect(useStore.getState().snapshot.items.task.responsible_uid).toBe('me');
+    expect(useStore.getState().toasts.length).toBeGreaterThan(0);
   });
 });

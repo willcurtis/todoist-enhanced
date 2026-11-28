@@ -15,8 +15,8 @@
 :root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta{gap:6px;margin-top:7px;line-height:18px}
 /* `:where` for the chip list: in `:is` the `.late:not(.repeatdot)` entry gave every chip two classes of
    weight, which outranked the Inherited colours below and left them all grey. */
-:root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta > :where(.at, .late:not(.repeatdot), .deadline, .est, .proj, .tag, .sect),
-.chipssample .task .meta > :where(.at, .late:not(.repeatdot), .deadline, .est, .proj, .tag, .sect){
+:root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta > :where(.at, .late:not(.repeatdot), .deadline, .est, .proj, .tag, .sect, .task-comments),
+.chipssample .task .meta > :where(.at, .late:not(.repeatdot), .deadline, .est, .proj, .tag, .sect, .task-comments){
   --chip-fg:var(--muted);
   --chip-bg:var(--subtle);
   display:inline-flex;align-items:center;gap:4px;
@@ -25,13 +25,19 @@
   background:var(--chip-bg);color:var(--chip-fg);
   font-size:var(--fs-12);line-height:18px;overflow-wrap:anywhere;
 }
-:root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta > :where(.at, .late:not(.repeatdot), .deadline, .est, .proj, .tag, .sect) .ic{
+:root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta > :where(.at, .late:not(.repeatdot), .deadline, .est, .proj, .tag, .sect, .task-comments) .ic{
   color:inherit;width:12px;height:12px;flex:0 0 auto;
 }
 :root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta > .est .ic,
 :root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta > .sect .ic{color:var(--faint)}
 :root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta > .late:not(.repeatdot){--chip-fg:var(--late-dark)}
 :root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta > .deadline{--chip-fg:var(--deadline)}
+.meta .deadline.drives-urgency{font-weight:650}
+.daynav{display:inline-flex;align-items:center;gap:2px;margin-left:0;vertical-align:middle;font-size:13px;font-weight:500;opacity:.55;transition:opacity .15s}
+.phead:hover .daynav,.ghead:hover .daynav,.daynav:focus-within{opacity:1}
+.daynav-chevron{display:inline-grid;place-items:center;width:16px;height:24px;border:0;padding:0;background:transparent;color:var(--muted,inherit);cursor:pointer}
+.daynav-chevron:hover,.daynav-chevron[aria-expanded=true]{color:var(--text,inherit)}
+.ghead .daynav{margin-left:0}
 
 :root[data-chips="inherited"] :is(.task, .tcard, .preview-task) .meta > .at{
   --chip-fg:var(--date-fg,var(--info));
@@ -47,6 +53,8 @@
   --chip-fg:color-mix(in srgb, var(--marker, var(--muted)) 72%, var(--text));
   --chip-bg:color-mix(in srgb, var(--marker, var(--muted)) 8%, var(--surface));
 }
+
+:root[data-chips="inherited"] :is(.task, .tcard, .preview-task) .meta > .proj{--chip-fg:var(--ink,var(--muted))}
 
 /* On a tinted callout a grey chip needs a surface of its own to be seen: the
    duration always, and every chip when the colours are off. Inherited chips
@@ -79,7 +87,7 @@
   flex:0 0 auto;width:18px;height:18px;min-width:18px;padding:0;margin:0;
   display:inline-grid;place-items:center;overflow:visible;
 }
-.meta > .repeatdot .ic{width:11px;height:11px;stroke-width:2}
+.meta > .repeatdot .ic{width:11px;height:11px;stroke-width:1.8}
 
 /* ---------- Project and view headers (#173) ----------
    Under the title: how many tasks, how long they are estimated to take, and
@@ -435,7 +443,7 @@
    Two columns for the scenes that have a picture (the picture, then the
    controls), one centred column for the greeting and the end. The controls
    scroll on their own so Back and Continue never leave the window. */
-.setup{height:min(700px,calc(100vh - 56px));min-height:0}
+.setup{height:min(700px,calc(100dvh - 56px));min-height:0}
 .setup-body{grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);align-items:stretch;overflow:hidden;min-height:0}
 .setup-preview{height:auto;min-height:0}
 .setup-controls{min-height:0;overflow-y:auto;padding:2px 4px 36px 2px}
@@ -477,7 +485,7 @@
   position:relative;flex:0 0 14px;display:grid;place-items:center;width:14px;height:14px;margin-top:4px;
   border:1.5px solid var(--border-strong);border-radius:4px;background:var(--surface);color:transparent;
 }
-.checkbox .ic{width:10px;height:10px;stroke-width:3}
+.checkbox .ic{width:10px;height:10px;stroke-width:2.5}
 :is(.checkitem, .checkboxwrap) input:checked + .checkbox{border-color:var(--accent);background:var(--accent);color:var(--on-accent,#fff)}
 :is(.checkitem, .checkboxwrap) input:focus-visible + .checkbox{outline:2px solid var(--accent);outline-offset:2px}
 .checkitem.done .checktext{color:var(--muted);text-decoration:line-through}
@@ -508,8 +516,13 @@
 .mdedit .cm-editor{background:transparent;color:inherit}
 .mdedit .cm-editor.cm-focused{outline:none}
 .mdedit .cm-scroller{font:inherit;line-height:inherit;overflow:visible}
+/* The composer's description stops growing at ten lines and scrolls inside
+   itself, so a long paste cannot push the buttons out of the sheet (#288). */
+.descedit.composer .cm-scroller{max-height:calc(10 * 1.5em);overflow-y:auto;overscroll-behavior:contain}
 .mdedit .cm-content{padding:0;font:inherit;caret-color:var(--text)}
 .mdedit .cm-line{padding:0;overflow-wrap:anywhere}
+.mdedit .cm-content,.mdedit .cm-editor{min-width:0;max-width:100%}
+.mdedit .cm-content{flex-shrink:1}
 .mdedit .cm-placeholder{color:var(--faint)}
 .mdedit .cm-cursor{border-left:1.5px solid var(--text)}
 .mdedit .cm-editor .cm-selectionBackground,
@@ -617,3 +630,51 @@
 :root[data-chips="neutral"] :is(.task,.tcard,.preview-task) .meta > .repeatdot{
   color:var(--muted);background:var(--subtle);
 }
+
+/* A tag keeps room around its icon, as the other chips do around theirs. */
+:root:not([data-chips="classic"]) :is(.task, .tcard, .preview-task) .meta > .tag{padding:2px 8px 2px 7px;margin-block:-1px}
+
+
+
+/* The account menu distinguishes a quick message from the longer survey. */
+.sidebar .side-top .menu:has(.account-feedback-copy){width:310px;max-width:calc(100vw - 24px)}
+.sidebar .side-top .menu button:has(.account-feedback-copy){white-space:normal;align-items:flex-start}
+.account-feedback-copy{display:flex;flex-direction:column;gap:3px;text-align:left;line-height:1.3;min-width:0}
+.account-feedback-copy small{font-size:var(--fs-11);color:var(--muted);font-weight:400}
+
+.survey-banner{position:relative;margin:16px 0 20px;padding:18px 20px;border-radius:var(--r-lg);background:color-mix(in srgb,var(--accent) 8%,var(--surface))}
+.survey-banner h2{font-size:var(--fs-14);font-weight:650;margin:0 150px 6px 0}.survey-banner>p{font-size:var(--fs-13);color:var(--muted);line-height:1.5;margin:0;max-width:65ch}.survey-dismiss{position:absolute;top:12px;right:14px;display:flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--muted);font-size:var(--fs-11);border-radius:6px;padding:5px;cursor:pointer}.survey-dismiss:hover{background:var(--subtle);color:var(--text)}.survey-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}@media(max-width:600px){.survey-banner{padding:17px}.survey-banner h2{margin-right:0;padding-top:26px}.survey-dismiss{top:8px;right:9px}}
+
+.sidebar .menu .account-feedback-copy small{margin-left:0;align-self:flex-start;white-space:normal}
+.detail-edit-surface.is-editing{border:1px solid var(--border-strong);border-radius:var(--r-md);padding:5px 7px 8px}
+.detail-edit-surface.is-editing .namefield.multiline{margin-left:0}
+.detail-edit-surface.is-editing .namefield.multiline .titlefield,.detail-edit-surface.is-editing .namefield.multiline .titlefield:focus,.detail-edit-surface.is-editing .namefield.multiline .titlefield:hover{border-color:transparent;outline:0}
+.detail-edit-surface.is-editing .descedit.detail,.detail-edit-surface.is-editing .descedit.detail:focus-within{border:0;outline:0;padding:0;margin:2px 0 0;background:transparent}
+
+.sidebar .side-top .menu:has(.account-feedback-copy){width:280px}
+.detail-edit-surface,.detail-edit-surface.is-editing{border:1px solid transparent;border-radius:var(--r-md);padding:0 7px 8px;margin-left:-8px}
+.detail-edit-surface.is-editing{border-color:var(--border-strong)}
+.detail-edit-surface .namefield.multiline{margin-left:0}
+.detail-edit-surface .namefield.multiline .titlefield,.detail-edit-surface .namefield.multiline .namemirror{padding-left:0;padding-right:0}
+.detail-edit-surface .namefield.multiline .titlefield:hover,.detail-edit-surface .titleview:hover,.detail-edit-surface .descview:hover{border-color:transparent}
+.detail-edit-surface .titleview{margin-left:0;padding-left:0}
+.detail-edit-surface .descview,.detail-edit-surface.is-editing .descedit.detail{width:100%;margin:2px 0 0;padding:0;border:0}
+.detail-edit-surface .descview.placeholder{display:flex;align-items:center;gap:6px}
+.detail-edit-surface .descview.placeholder .ic{color:var(--faint)}
+
+/* Keep the task title aligned to its checkbox without a hover frame. */
+.detail-headline .detail-edit-surface .namefield.multiline .titlefield:hover,
+.detail-headline .detail-edit-surface .namefield.multiline .titlefield:focus:hover,
+.detail-headline .detail-edit-surface .titleview:hover{border-color:transparent;background:transparent;box-shadow:none}
+.survey-dismiss{font:inherit;font-size:var(--fs-12);font-weight:400;line-height:1.35;align-items:center;justify-content:center}
+.survey-dismiss .ic{flex:none}
+
+/* Quiet secondary actions and keyboard hints. */
+.composer-cancel.btn.quiet, .composer-cancel.btn.quiet:hover { color:var(--muted); background:transparent; box-shadow:none; }
+.detail-side:hover .propkey { opacity:.6; }
+.prop:focus-within .propkey { opacity:1; }
+.dashboard-bento .dashboard-group-label { text-transform:none; letter-spacing:normal; }
+.descedit.composer .description-fallback{display:block;width:100%;min-height:1.5em;padding:0;border:0;resize:none;outline:0;background:transparent;color:var(--text);font:inherit;line-height:1.5}
+.descedit.composer .description-fallback::placeholder{color:var(--faint)}
+.subtaskactions .trow-actions { visibility:visible; }
+.subtaskactions .trow-actions > button:not(.row-more), .subtaskactions .trow-actions > .row-assignee { display:none; }

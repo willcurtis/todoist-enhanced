@@ -1,7 +1,7 @@
 {
   "name": "the-tech-shed-todoist",
   "private": true,
-  "version": "2.6.1",
+  "version": "2.40.0",
   "engines": {
     "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
   },
@@ -11,13 +11,15 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "icons": "node scripts/make-icons.mjs",
+    "check:bundle": "node scripts/check-bundle.mjs",
     "package": "npm run build && node scripts/package.mjs",
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "e2e:release": "PLAYWRIGHT_DEV=1 playwright test"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.1",
@@ -27,10 +29,11 @@
     "@dnd-kit/modifiers": "^9.0.0",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
+    "@hugeicons/core-free-icons": "^4.4.0",
+    "@hugeicons/react": "^1.1.10",
     "date-fns": "^4.1.0",
     "emojibase-data": "17.0.0",
     "idb": "^8.0.3",
-    "lucide-react": "^1.47.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "zustand": "^5.0.8"
@@ -45,6 +48,7 @@
     "eslint": "^9.39.5",
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.13.0",
+    "lucide-react": "^1.47.0",
     "sharp": "^0.35.5",
     "typescript": "^5.7.3",
     "typescript-eslint": "^8.71.1",
@@ -53,6 +57,9 @@
     "vitest": "^5.0.4"
   },
   "overrides": {
-    "@codemirror/language": "6.12.4"
+    "@codemirror/language": "6.12.4",
+    "workbox-build": {
+      "glob": "^14.0.6"
+    }
   }
 }

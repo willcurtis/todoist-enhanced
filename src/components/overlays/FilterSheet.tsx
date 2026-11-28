@@ -3,7 +3,7 @@ import { Overlay } from './Overlay';
 import { useConfirm } from './Confirm';
 import { COLOUR_CHOICES } from './ProjectSheet';
 import { Icon } from '../Icon';
-import { ProjectIcon, ProjectIconGrid } from '../ProjectIconPicker';
+import { ProjectIcon, ProjectIconGrid } from '../ProjectIcon';
 import { readProjectIcon, stripProjectIcon, withProjectIcon } from '@/domain/projectIcons';
 import { useT } from '@/hooks/useT';
 import { useStore } from '@/store/store';
@@ -199,7 +199,7 @@ export function FilterSheet({ target, onClose }: { target: FilterSheetTarget; on
           />
           <span className="menuhint">
             {t('filters.queryHint')}{' '}
-            <a href="https://todoist.com/help/articles/introduction-to-filters-V98wIH" target="_blank" rel="noreferrer">
+            <a href="https://todoist.com/help/articles/introduction-to-filters-V98wIH?utm_source=todoist_enhanced&amp;utm_medium=referral&amp;utm_campaign=product&amp;utm_content=filter-help" target="_blank" rel="noreferrer">
               {t('filters.queryHelp')}
             </a>
           </span>
