@@ -1,0 +1,3 @@
+FROM caddy:2-alpine
+COPY dist /srv
+COPY brain/deploy/Caddyfile /etc/caddy/Caddyfile

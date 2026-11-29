@@ -1,0 +1,48 @@
+name: techshed-brain
+services:
+  web:
+    image: techshed-brain-web:initial
+    restart: unless-stopped
+    ports: ["443:443"]
+    environment:
+      BRAIN_HOST: ${BRAIN_HOST:-brain.thetechshed.dev}
+    volumes: ["caddy_data:/data", "caddy_config:/config"]
+    depends_on: [api]
+    mem_limit: 96m
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }
+  api:
+    image: techshed-brain-api:initial
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://brain:${DB_PASSWORD:?Set DB_PASSWORD}@db:5432/brain
+      APP_ORIGIN: https://brain.thetechshed.dev
+      NODE_OPTIONS: --max-old-space-size=128
+    depends_on:
+      db: { condition: service_healthy }
+    mem_limit: 256m
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: brain
+      POSTGRES_USER: brain
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+    command:
+      ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=20"]
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U brain -d brain"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:

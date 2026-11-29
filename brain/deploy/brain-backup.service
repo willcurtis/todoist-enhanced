@@ -1,0 +1,7 @@
+[Unit]
+Description=Brain database backup
+Requires=docker.service
+After=docker.service
+[Service]
+Type=oneshot
+ExecStart=/opt/brain/backup.sh

@@ -1,0 +1,1 @@
+{"name":"techshed-brain-api","private":true,"type":"module","scripts":{"start":"node index.mjs","test":"node --test test.mjs"},"dependencies":{"express":"^5.1.0","pg":"^8.16.0","express-rate-limit":"^8.0.0"}}

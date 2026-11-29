@@ -1,0 +1,6 @@
+*
+!dist/
+!dist/**
+!brain/
+!brain/deploy/
+!brain/deploy/**

@@ -1,4 +1,4 @@
-import { StrictMode } from 'react';
+import { StrictMode, lazy, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -33,6 +33,8 @@ watchInstall();
 watchAppUpdate();
 watchAccount(useStore);
 
+const Brain = import.meta.env.VITE_BRAIN === '1' ? lazy(() => import('./brain/Brain')) : null;
+
 const params = new URLSearchParams(window.location.search);
 const desktopReturn = !window.enhancedDesktop && /^desktop_[A-Za-z0-9_-]+$/.test(params.get('state') ?? '')
   && (params.has('code') || params.has('error'));
@@ -53,7 +55,7 @@ if (desktopReturn) {
 } else createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
-      <App />
+      {Brain ? <Suspense fallback={<p>Opening Brain…</p>}><Brain /></Suspense> : <App />}
     </ErrorBoundary>
   </StrictMode>,
 );

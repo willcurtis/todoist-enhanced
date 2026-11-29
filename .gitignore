@@ -20,3 +20,7 @@ REDDIT-*.md
 # Playwright
 test-results/
 playwright-report/
+
+# Brain runtime secrets and database exports
+brain/.env
+brain/backups/

@@ -137,7 +137,7 @@ function roundHugeiconsPaths(): Plugin {
 export default defineConfig({
   // Relative base so the build can be dropped into any subfolder on Infomaniak.
   base: './',
-  server: { host: '127.0.0.1', port: 5192, strictPort: true, watch: { ignored: ['**/test-results*/**', '**/playwright-report/**'] } },
+  server: { proxy: process.env.BRAIN_API_PROXY ? { '/api': process.env.BRAIN_API_PROXY } : undefined, host: '127.0.0.1', port: 5192, strictPort: true, watch: { ignored: ['**/test-results*/**', '**/playwright-report/**'] } },
   preview: { headers: SECURITY_HEADERS },
   define: APP_DEFINE,
   resolve: {
