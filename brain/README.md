@@ -10,7 +10,7 @@ Nanode (London 2, 1 GB RAM). Build images on a workstation or CI, not on the VM.
 ```sh
 npm ci
 PUBLIC_URL=https://brain.thetechshed.dev/ VITE_BRAIN=1 npm run build
-docker build --platform linux/amd64 -f brain/deploy/Dockerfile.web -t techshed-brain-web:initial .
+docker build --platform linux/amd64 -f brain/deploy/Dockerfile.web -t techshed-brain-web:formatting-fix .
 docker build --platform linux/amd64 -t techshed-brain-api:initial brain/server
 ```
 

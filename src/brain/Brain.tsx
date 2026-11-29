@@ -47,9 +47,21 @@ export default function Brain() {
       ? false
       : !!location.search.includes("code="),
   );
-  const [dark, setDark] = useState(
-    localStorage.getItem("brain-theme") !== "light",
+  // Both navigation shells share the existing preference. Only a user click
+  // calls setPrefs; resolving system colour scheme never writes preferences.
+  const theme = useStore((state) => state.prefs.theme);
+  const setPrefs = useStore((state) => state.setPrefs);
+  const [systemDark, setSystemDark] = useState(() =>
+    window.matchMedia('(prefers-color-scheme: dark)').matches,
   );
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const update = () => setSystemDark(media.matches);
+    media.addEventListener('change', update);
+    update();
+    return () => media.removeEventListener('change', update);
+  }, []);
+  const dark = theme === 'dark' || (theme === 'system' && systemDark);
   useEffect(() => {
     document.title = "The Tech Shed Brain";
   }, []);
@@ -216,8 +228,7 @@ export default function Brain() {
         </nav>
         <button
           onClick={() => {
-            setDark(!dark);
-            localStorage.setItem("brain-theme", dark ? "light" : "dark");
+            setPrefs({ theme: dark ? "light" : "dark" });
           }}
         >
           {dark ? "Light mode" : "Dark mode"}

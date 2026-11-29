@@ -1,0 +1,20 @@
+/* global window, document, innerHeight, getComputedStyle */
+import {chromium,expect} from '../../node_modules/@playwright/test/index.mjs';
+const browser=await chromium.launch();const page=await browser.newPage({viewport:{width:1440,height:1000}});const errors=[];page.on('pageerror',e=>errors.push(e.message));
+await page.addInitScript(()=>{localStorage.setItem('brain-todoist-owner','format-test');localStorage.setItem('skipSetup','1');});
+await page.route('**/api/**',route=>{const path=new URL(route.request().url()).pathname;if(!path.startsWith('/api/'))return route.continue();return route.fulfill({json:path==='/api/me'?{id:'format-test',email:'layout@example.test',admin:false}:{notes:[],next:null}});});
+await page.goto(process.env.BRAIN_TEST_URL ?? 'http://localhost:5199');await page.getByRole('button',{name:'Tasks',exact:true}).click();await page.evaluate(async()=>await window.__store.getState().startDemo());
+await expect(page.locator('.brain-tasks .sidebar')).toBeVisible();
+await page.evaluate(()=>window.__store.getState().setPrefs({theme:'light'}));
+await expect(page.locator('html')).toHaveAttribute('data-theme','light');await expect(page.locator('.brain-shell')).toHaveClass(/brain-light/);
+const measure=()=>page.evaluate(()=>{const heading=document.querySelector('.brain-tasks h1');const nav=document.querySelector('.brain-tasks .navitem');return {heading:getComputedStyle(heading).color,text:getComputedStyle(document.documentElement).getPropertyValue('--text').trim(),border:getComputedStyle(nav).borderTopWidth,rect:document.querySelector('.brain-tasks .app').getBoundingClientRect().bottom,height:innerHeight};});
+let m=await measure();console.log('light',m);expect(m.heading).toBe('rgb(32, 32, 32)');expect(m.border).toBe('0px');expect(m.rect).toBeLessThanOrEqual(m.height+1);
+await page.waitForTimeout(600);await page.screenshot({path:'/tmp/brain-fixed-tasks-light.png'});
+await page.locator('.brain-top').getByRole('button',{name:'Dark mode',exact:true}).click();await expect(page.locator('html')).toHaveAttribute('data-theme','dark');await expect(page.locator('.brain-shell')).toHaveClass(/brain-dark/);
+m=await measure();console.log('dark',m);expect(m.heading).not.toBe('rgb(32, 32, 32)');expect(m.border).toBe('0px');
+await page.waitForTimeout(600);await page.screenshot({path:'/tmp/brain-fixed-tasks-dark.png'});
+await page.locator('.brain-tasks .sidebar .theme-toggle').click();await expect(page.locator('.brain-shell')).toHaveClass(/brain-light/);
+await page.locator('.brain-top').getByRole('button',{name:'Notes',exact:true}).click();await expect(page.getByRole('button',{name:'Write your first note'})).toBeVisible();
+await page.setViewportSize({width:390,height:844});await page.locator('.brain-top').getByRole('button',{name:'Tasks',exact:true}).click();
+const bounds=await page.locator('.brain-tasks .app').boundingBox();expect(bounds.y+bounds.height).toBeLessThanOrEqual(845);await page.waitForTimeout(600);await page.screenshot({path:'/tmp/brain-fixed-mobile.png'});
+if(errors.length)throw Error(errors.join('\n'));console.log('PASS task CSS isolation, both theme controls, Notes navigation and mobile bounds');await browser.close();

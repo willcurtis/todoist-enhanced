@@ -1,4 +1,6 @@
 .brain-shell {
+  display: flex;
+  flex-direction: column;
   --brain-bg: #101b16;
   --brain-panel: #16241d;
   --brain-text: #edf5ef;
@@ -21,9 +23,9 @@
   --brain-line: #d4dfd5;
   --brain-accent: #16723c;
 }
-.brain-shell button,
-.brain-shell input,
-.brain-shell select,
+:is(.brain-top, .brain-workspace) button,
+:is(.brain-top, .brain-workspace) input,
+:is(.brain-top, .brain-workspace) select,
 .brain-auth input,
 .brain-auth button {
   font: inherit;
@@ -33,28 +35,29 @@
   background: transparent;
   padding: 8px 12px;
 }
-.brain-shell button,
+:is(.brain-top, .brain-workspace) button,
 .brain-auth button {
   cursor: pointer;
 }
-.brain-shell button:hover,
-.brain-shell button[aria-pressed="true"] {
+:is(.brain-top, .brain-workspace) button:hover,
+:is(.brain-top, .brain-workspace) button[aria-pressed="true"] {
   background: var(--brain-line);
 }
-.brain-shell button:disabled {
+:is(.brain-top, .brain-workspace) button:disabled {
   opacity: 0.5;
   cursor: wait;
 }
-.brain-shell input:focus,
-.brain-shell button:focus-visible,
-.brain-shell select:focus {
+:is(.brain-top, .brain-workspace) input:focus,
+:is(.brain-top, .brain-workspace) button:focus-visible,
+:is(.brain-top, .brain-workspace) select:focus {
   outline: 2px solid var(--brain-accent);
   outline-offset: 2px;
 }
-.brain-shell select option {
+:is(.brain-top, .brain-workspace) select option {
   background: var(--brain-panel);
 }
 .brain-top {
+  flex-shrink: 0;
   height: 72px;
   display: flex;
   align-items: center;
@@ -290,7 +293,10 @@
 }
 .brain-tasks {
   position: relative;
-  height: calc(100dvh - 72px);
+  color: var(--text);
+  font: 1rem "SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  flex: 1;
+  min-height: 0;
 }
 .brain-tasks .app {
   height: 100%;

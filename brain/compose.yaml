@@ -1,7 +1,7 @@
 name: techshed-brain
 services:
   web:
-    image: techshed-brain-web:initial
+    image: techshed-brain-web:formatting-fix
     restart: unless-stopped
     ports: ["443:443"]
     environment:
