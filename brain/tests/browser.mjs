@@ -76,7 +76,7 @@ await page.setViewportSize({ width: 390, height: 844 });
 await page.getByRole("button", { name: "Light mode" }).click();
 await page.screenshot({ path: "/tmp/brain-mobile.png", fullPage: true });
 if (
-  await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)
+  await page.evaluate(() => globalThis.document.documentElement.scrollWidth > globalThis.innerWidth)
 )
   throw Error("Mobile horizontal overflow");
 if (errors.length) throw Error(errors.join("\n"));
